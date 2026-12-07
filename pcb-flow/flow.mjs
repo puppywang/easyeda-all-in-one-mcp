@@ -7,7 +7,8 @@
 //   net_rules {default|<net>: {width, clearance}}, pours [{net, x0, x1}],
 //   stitch [{net, x_range, count, min_spacing}], silk {pin_label_connector}
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { cpus } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureRouter, routerName, routerStatus, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
@@ -27,26 +28,59 @@ function legacyWarnings() {
   return old.length ? [`ignored (the Freerouting 2.1.0 jar is no longer used): ${old.join(", ")}`] : [];
 }
 
-function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, optimize = true }) {
+// Freerouting settings applied unless the floorplan ("router_params") or the call ("routerParams") overrides them.
+// Chosen on the free-router benchmark (RC4 / H723, 4-layer with planes, 2026-12-08): a cheaper wrong-way direction
+// gave 16-18 % fewer signal vias and 3-5 % less wire than the default 2.5, over several routing orders.
+export const FREEROUTING_DEFAULTS = { "scoring.default_undesired_direction_trace_cost": 1.25 };
+const SEED_KEY = "autorouter.item_order_seed";
+
+function routerParamArgs(params) {
+  return Object.entries(params).map(([k, v]) => {
+    if (!/^[A-Za-z_]+(\.[A-Za-z_]+)*$/.test(k)) throw new Error(`bad router setting name '${k}'`);
+    if (!["string", "number", "boolean"].includes(typeof v) || /[\s=]/.test(String(v))) throw new Error(`bad value for router setting ${k}`);
+    return `--router.${k}=${v}`;
+  });
+}
+
+// spawn without blocking the event loop (several routers may run at once); hard kill after timeoutMs
+function spawnAsync(exe, args, { timeoutMs, env }) {
+  return new Promise((resolve) => {
+    let out = "", done = false, killed = false;
+    const finish = (status, error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve({ status, error: error || (killed ? new Error(`killed after ${timeoutMs / 1000} s`) : null), stdout: out });
+    };
+    const child = spawn(exe, args, { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const timer = setTimeout(() => { killed = true; child.kill("SIGKILL"); }, timeoutMs);
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { out += d; });
+    child.on("error", (e) => finish(null, e));
+    child.on("close", (code) => finish(code, null));
+  });
+}
+
+async function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, optimize = true, params = {}, optimizerThreads = 16 }) {
   // the router gets the time budget itself and writes its best result; the hard kill is only a backstop
-  const opts = { encoding: "utf-8", timeout: (timeoutSec + 30) * 1000, maxBuffer: 256 << 20, killSignal: "SIGKILL",
+  const opts = { timeoutMs: (timeoutSec + 30) * 1000,
     env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true" } };
   const budget = Math.max(10, timeoutSec - 5);
   let p, st = {};
   if (name === "fastroute") {
     rmSync(reportPath, { force: true });
-    p = spawnSync(exe, ["-de", dsn, "-do", ses, "-mp", String(passes), `--max-time=${budget}`, `--report=${reportPath}`,
+    p = await spawnAsync(exe, ["-de", dsn, "-do", ses, "-mp", String(passes), `--max-time=${budget}`, `--report=${reportPath}`,
       ...(optimize ? [] : ["--router.optimizer.enabled=false"])], opts);
     try {
       const r = JSON.parse(readFileSync(reportPath, "utf-8")).stats;
       st = { incomplete: r.unrouted, vias: r.vias, violations: r.violations - (r.violations_unfixable || 0) };
     } catch {}
   } else {
-    p = spawnSync(exe, ["-de", dsn, "-do", ses, `--router.autorouter.max_passes=${passes}`, `--router.job_timeout=${hms(budget)}`,
+    p = await spawnAsync(exe, ["-de", dsn, "-do", ses, `--router.autorouter.max_passes=${passes}`, `--router.job_timeout=${hms(budget)}`,
       ...(optimize ? [] : ["--router.optimizer.enabled=false"]),
-      "--router.optimizer.max_threads=16", "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true",
-      "--profile.allow_telemetry=false"], opts);
-    const log = (p.stdout || "") + (p.stderr || "");
+      `--router.optimizer.max_threads=${optimizerThreads}`, "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true",
+      "--profile.allow_telemetry=false", ...routerParamArgs({ ...FREEROUTING_DEFAULTS, ...params })], opts);
+    const log = p.stdout || "";
     const pre = +(log.match(/Board has (\d+) pre-existing clearance/) || [])[1] || 0; // e.g. pads inside one footprint
     const m = [...log.matchAll(/incomplete connections: (\d+), clearance violations: (\d+)/g)].pop()
       || [...log.matchAll(/\((\d+) unrouted and (\d+) violations\)/g)].pop();
@@ -54,10 +88,40 @@ function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, optimi
   }
   const sesTxt = existsSync(ses) ? readFileSync(ses, "utf-8") : "";
   return { engine: name, version: ROUTERS[name].version, ok: p.status === 0 && !p.error && !!sesTxt, timedOut: !!p.error,
-    log: (p.stdout || "") + (p.stderr || ""), sesTxt, incomplete: st.incomplete ?? null,
+    log: p.stdout || "", sesTxt, incomplete: st.incomplete ?? null,
     vias: st.vias ?? (sesTxt ? (sesTxt.match(/\(via /g) || []).length : null), violations: st.violations ?? null,
     preExistingViolations: st.preExistingViolations };
 }
+
+// Route the same DSN `seeds` times in parallel with different routing orders (Freerouting's item_order_seed;
+// run 0 keeps the default order). Each run writes <base>_s<k>.ses / .log; a single run writes <base>.ses / .log.
+async function routeRuns(name, exe, dsn, base, { seeds = 1, passes, timeoutSec, optimize, params = {} }) {
+  const n = name === "freerouting" ? Math.max(1, Math.min(16, Math.floor(seeds || 1))) : 1;
+  const threads = Math.max(1, Math.floor((cpus().length || 2) / n));
+  return Promise.all(Array.from({ length: n }, async (_, k) => {
+    const stem = n === 1 ? base : `${base}_s${k}`;
+    const ses = `${stem}.ses`;
+    rmSync(ses, { force: true }); // a stale SES from an earlier run must not be imported after a failure
+    const p = k === 0 ? params : { ...params, [SEED_KEY]: k };
+    const t0 = Date.now();
+    const r = await runRouter(name, exe, dsn, ses, { passes, timeoutSec, optimize, params: p, optimizerThreads: Math.min(16, threads),
+      reportPath: `${stem}.report.json` });
+    writeFileSync(`${stem}.log`, r.log);
+    return { ...r, seed: n === 1 ? null : k, ses, logPath: `${stem}.log`, seconds: (Date.now() - t0) / 1000 };
+  }));
+}
+
+// Best run: passes the gate (routed, nothing unrouted, no new violations), then the lowest free-router score if
+// every candidate has one, else fewest unrouted / violations / vias.
+function pickBest(runs) {
+  const gate = (r) => (r.ok && r.incomplete === 0 && (r.violations ?? 0) <= 0 ? 0 : 1);
+  const scored = runs.every((r) => !r.ok || typeof r.score === "number");
+  const key = (r) => [gate(r), r.ok ? 0 : 1, r.incomplete ?? 1e9, scored ? (r.score ?? 1e9) : 0, r.violations ?? 1e9, r.vias ?? 1e9];
+  return [...runs].sort((a, b) => { const x = key(a), y = key(b); for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; })[0];
+}
+
+const runSummary = (r) => ({ seed: r.seed, routed: r.ok, incomplete: r.incomplete, vias: r.vias, clearanceViolations: r.violations,
+  ...(typeof r.score === "number" ? { score: r.score, scoreRoute: r.scoreRoute, gate: r.gate } : {}), seconds: r.seconds });
 
 // evalFn(src) runs an async-function source in the editor page and returns its value.
 // cdpSend(method, params) sends a raw CDP command (used for the Shift+B pour rebuild hotkey).
@@ -84,6 +148,27 @@ export function makeFlow({ evalFn, cdpSend }) {
     return p.stdout;
   }
 
+  // Score routed sessions with free-router (same metrics and weights as `free-router bench`). Needs a fresh
+  // board.json of the placement that was routed, so the board is read from the editor first.
+  async function scoreRuns(dir, dsn, runs) {
+    try {
+      await flow.readBoard(dir);
+      const sch = w(dir, "sch.json");
+      for (const r of runs) {
+        if (!r.ok) continue;
+        const args = ["score", "--ses", r.ses, "--board", w(dir, "board.json"), "--dsn", dsn, "--router-log", r.logPath, "--json"];
+        if (existsSync(join(dir, "floorplan.json"))) args.push("--floorplan", join(dir, "floorplan.json"));
+        if (existsSync(sch)) args.push("--sch", sch);
+        const o = JSON.parse(freeRouter(args, 120));
+        Object.assign(r, { score: o.score, scoreRoute: o.score_route, gate: o.gate, scoreParts: o.parts });
+      }
+      return { ok: true };
+    } catch (e) {
+      for (const r of runs) delete r.score;
+      return { error: e.message.split("\n")[0].slice(0, 300) };
+    }
+  }
+
   const flow = {
     async readBoard(dir) {
       const b = await run("read_board.js");
@@ -105,25 +190,43 @@ export function makeFlow({ evalFn, cdpSend }) {
       return await run("apply_place.js", { place: c.place }); // also wipes tracks/vias/pours
     },
 
-    async autoroute(dir, { tag = "route", passes = 30, timeoutSec = 150, doImport = true, engine, optimize = true } = {}) {
+    // seeds > 1: route that many times in parallel (different routing orders) and import the best; runs are
+    // compared with the free-router score when free-router is installed (score=true also scores a single run).
+    async autoroute(dir, { tag = "route", passes = 30, timeoutSec = 150, doImport = true, engine, optimize = true, seeds = 1,
+      routerParams, score } = {}) {
       const s = spec(dir);
       const name = pickEngine(engine, s);
       const router = await ensureRouter(name); // downloads the pinned release on first use
+      const params = { ...(s.router_params || {}), ...(routerParams || {}) };
       const { text } = await run("export_dsn.js");
       writeFileSync(w(dir, `${tag}_raw.dsn`), text);
       py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
       const sesPath = w(dir, `${tag}.ses`);
-      rmSync(sesPath, { force: true }); // a stale SES from an earlier run must not be imported after a failure
-      const t0 = Date.now();
-      const r = runRouter(name, router.path, w(dir, `${tag}.dsn`), sesPath, { passes, timeoutSec, optimize, reportPath: w(dir, `${tag}.report.json`) });
-      writeFileSync(w(dir, `${tag}.log`), r.log);
-      const res = { tag, engine: `${r.engine} ${r.version}`, routed: r.ok, timedOut: r.timedOut, seconds: (Date.now() - t0) / 1000,
-        incomplete: r.incomplete, vias: r.vias, clearanceViolations: r.violations, ses: sesPath,
-        ...(router.downloaded ? { installed: router.path } : {}) };
+      rmSync(sesPath, { force: true });
       const warn = legacyWarnings();
+      if (seeds > 1 && name !== "freerouting") warn.push(`seeds apply to freerouting only; ${name} routed once`);
+      const t0 = Date.now();
+      const runs = await routeRuns(name, router.path, w(dir, `${tag}.dsn`), sesPath.replace(/\.ses$/, ""),
+        { seeds, passes, timeoutSec, optimize, params });
+      let scoring = null;
+      if (runs.length > 1 || score) {
+        scoring = await scoreRuns(dir, w(dir, `${tag}.dsn`), runs);
+        if (scoring.error) warn.push(`free-router score unavailable (${scoring.error}); runs ranked by unrouted / violations / vias`);
+      }
+      const best = pickBest(runs);
+      if (runs.length > 1 && best.ok) {
+        writeFileSync(sesPath, best.sesTxt);
+        writeFileSync(w(dir, `${tag}.log`), best.log);
+      }
+      const res = { tag, engine: `${best.engine} ${best.version}`, routed: best.ok, timedOut: best.timedOut,
+        seconds: (Date.now() - t0) / 1000, incomplete: best.incomplete, vias: best.vias, clearanceViolations: best.violations,
+        ...(typeof best.score === "number" ? { score: best.score, scoreRoute: best.scoreRoute, gate: best.gate } : {}),
+        ses: sesPath, routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params } : undefined,
+        ...(runs.length > 1 ? { bestSeed: best.seed, runs: runs.map(runSummary) } : {}),
+        ...(router.downloaded ? { installed: router.path } : {}) };
       if (warn.length) res.warnings = warn;
       if (res.routed && doImport) {
-        res.imported = await run("import_ses.js", { ses: r.sesTxt });
+        res.imported = await run("import_ses.js", { ses: best.sesTxt });
         res.widths = await run("set_widths.js", { rules: s.net_rules }); // SES import resets widths to default
       }
       return res;
@@ -134,21 +237,24 @@ export function makeFlow({ evalFn, cdpSend }) {
       const cands = JSON.parse(readFileSync(w(dir, "candidates.json"), "utf-8"));
       // Freerouting 2.6 without the optimizer is deterministic: one run per candidate is enough by default
       const trials = opts.trials || 1;
-      const better = (a, b) => (a.incomplete ?? 1e9) - (b.incomplete ?? 1e9) || (a.vias ?? 1e9) - (b.vias ?? 1e9);
+      const better = (a, b) => (a.incomplete ?? 1e9) - (b.incomplete ?? 1e9) || (a.score ?? 0) - (b.score ?? 0)
+        || (a.vias ?? 1e9) - (b.vias ?? 1e9);
       const rows = [];
       for (const c of cands) {
         await flow.applyPlacement(dir, c.seed);
         let best = null;
         const tries = [];
         for (let k = 0; k < trials; k++) {
-          const r = await flow.autoroute(dir, { ...opts, tag: `route_${c.seed}_t${k}`, doImport: false });
+          const r = await flow.autoroute(dir, { score: true, ...opts, tag: `route_${c.seed}_t${k}`, doImport: false });
           tries.push(r.vias);
           if (r.routed && (!best || better(r, best) < 0)) best = r;
         }
         rows.push({ seed: c.seed, placeCost: c.cost, viasPerTrial: tries, ...(best || { incomplete: null, vias: null }) });
       }
-      const key = (r) => [r.incomplete ?? 1e9, r.vias ?? 1e9, r.placeCost.hpwl];
-      rows.sort((a, b) => { const x = key(a), y = key(b); for (let k = 0; k < 3; k++) if (x[k] !== y[k]) return x[k] - y[k]; return 0; });
+      // free-router score when every routed candidate has one, else vias; HPWL breaks ties
+      const scored = rows.every((r) => r.incomplete == null || typeof r.score === "number");
+      const key = (r) => [r.incomplete ?? 1e9, scored ? (r.score ?? 1e9) : 0, r.vias ?? 1e9, r.placeCost.hpwl];
+      rows.sort((a, b) => { const x = key(a), y = key(b); for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return x[k] - y[k]; return 0; });
       const best = rows[0];
       await flow.applyPlacement(dir, best.seed);
       // import the very SES that won instead of routing again (the optimizer is multi-threaded, not reproducible)
@@ -156,7 +262,7 @@ export function makeFlow({ evalFn, cdpSend }) {
         imported: await run("import_ses.js", { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8") }),
         widths: await run("set_widths.js", { rules: spec(dir).net_rules }) };
       writeFileSync(w(dir, "explore.json"), JSON.stringify({ rows, best: best.seed, final }, null, 1));
-      return { ranking: rows.map(({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations }) => ({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations })), best: best.seed, final };
+      return { ranking: rows.map(({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score }) => ({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score })), best: best.seed, final };
     },
 
     // Install (if needed) and report the autorouters; no editor needed.
@@ -176,21 +282,29 @@ export function makeFlow({ evalFn, cdpSend }) {
     },
 
     // Route any Specctra DSN file (EasyEDA, KiCad, ...) to a SES without the editor.
-    async routeDsn({ dsn, ses, engine, passes = 30, timeoutSec = 150, optimize = true }) {
+    async routeDsn({ dsn, ses, engine, passes = 30, timeoutSec = 150, optimize = true, seeds = 1, routerParams }) {
       if (!existsSync(dsn)) throw new Error(`DSN not found: ${dsn}`);
       const name = pickEngine(engine);
       const router = await ensureRouter(name);
       const sesPath = ses || dsn.replace(/\.dsn$/i, "") + ".ses";
+      const base = sesPath.replace(/\.ses$/i, "");
       rmSync(sesPath, { force: true });
+      const params = routerParams || {};
       const t0 = Date.now();
-      const r = runRouter(name, router.path, dsn, sesPath, { passes, timeoutSec, optimize, reportPath: sesPath.replace(/\.ses$/i, "") + ".report.json" });
-      const logPath = sesPath.replace(/\.ses$/i, "") + ".log";
-      writeFileSync(logPath, r.log);
+      const runs = await routeRuns(name, router.path, dsn, base, { seeds, passes, timeoutSec, optimize, params });
+      const best = pickBest(runs); // no board.json here: ranked by unrouted / violations / vias
+      if (runs.length > 1 && best.ok) {
+        writeFileSync(sesPath, best.sesTxt);
+        writeFileSync(base + ".log", best.log);
+      }
       const warn = legacyWarnings();
-      return { engine: `${r.engine} ${r.version}`, routed: r.ok, timedOut: r.timedOut, seconds: (Date.now() - t0) / 1000,
-        incomplete: r.incomplete, vias: r.vias, clearanceViolations: r.violations, preExistingViolations: r.preExistingViolations,
-        ses: r.ok ? sesPath : null, log: logPath, ...(router.downloaded ? { installed: router.path } : {}),
-        ...(warn.length ? { warnings: warn } : {}) };
+      if (seeds > 1 && name !== "freerouting") warn.push(`seeds apply to freerouting only; ${name} routed once`);
+      return { engine: `${best.engine} ${best.version}`, routed: best.ok, timedOut: best.timedOut, seconds: (Date.now() - t0) / 1000,
+        incomplete: best.incomplete, vias: best.vias, clearanceViolations: best.violations, preExistingViolations: best.preExistingViolations,
+        ses: best.ok ? sesPath : null, log: base + ".log",
+        routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params } : undefined,
+        ...(runs.length > 1 ? { bestSeed: best.seed, runs: runs.map(runSummary) } : {}),
+        ...(router.downloaded ? { installed: router.path } : {}), ...(warn.length ? { warnings: warn } : {}) };
     },
 
     async pours(dir) {

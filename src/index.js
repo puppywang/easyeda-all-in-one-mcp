@@ -1650,6 +1650,13 @@ const routeOpts = {
   timeoutSec: z.number().optional().describe("time budget; the router stops and keeps its best result (default 150)"),
   optimize: z.boolean().optional().describe("run the optimizer within timeoutSec (default true); false = route only, ~1 min on RC4, deterministic"),
   engine,
+  seeds: z.number().int().min(1).max(16).optional().describe("freerouting: route this many times in parallel with different " +
+    "routing orders and keep the best (default 1). Results vary a lot with the order; 4-8 seeds cost about one run's time on a " +
+    "multi-core machine. autoroute/explore rank the runs with the free-router score, route_dsn by unrouted / violations / vias"),
+  routerParams: z.record(z.union([z.string(), z.number(), z.boolean()])).optional().describe("extra Freerouting 2.6 settings, " +
+    "passed as --router.<key>=<value>, e.g. {\"scoring.via_costs\": 50, \"autorouter.priority_net_classes\": \"USB_DP,USB_DM\"} " +
+    "(dsn_prep gives every net its own class). Defaults: scoring.default_undesired_direction_trace_cost=1.25; floorplan.json " +
+    "\"router_params\" applies first"),
 };
 
 flowTool("pcb_flow_router_setup", "Install / check the autorouters",
@@ -1670,13 +1677,17 @@ flowTool("pcb_flow_route_dsn", "Route a Specctra DSN file (no editor)",
 flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "Export Specctra DSN, inject floorplan net_rules, barrier keepout and the pours as planes (floorplan dsn_planes: solid | shared | off), " +
   "run the autorouter headless, import the SES and re-apply net widths. " +
-  "Returns unrouted count, vias, clearance violations. Set doImport=false to only score.",
-  { workDir, doImport: z.boolean().optional(), ...routeOpts },
+  "Returns unrouted count, vias, clearance violations; with seeds > 1 (or score=true) also the free-router quality score " +
+  "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score.",
+  { workDir, doImport: z.boolean().optional(),
+    score: z.boolean().optional().describe("score a single run with free-router too (needs free-router; reads the board first)"),
+    ...routeOpts },
   ({ workDir, ...o }) => flow.autoroute(workDir, o));
 
 flowTool("pcb_flow_explore", "Route all placement candidates, keep the best",
   "For every candidate in work/candidates.json: apply, route `trials` times, keep the best run; " +
-  "rank candidates by (unrouted, vias, HPWL); re-apply the winner and import its winning SES. Tip: optimize=false for fast ranking.",
+  "rank candidates by (unrouted, free-router score, vias, HPWL; the score only if free-router is installed); re-apply the winner " +
+  "and import its winning SES. Tip: optimize=false for fast ranking.",
   { workDir, trials: z.number().optional().describe("routing runs per candidate (default 1; the router is deterministic without the optimizer)"), ...routeOpts },
   ({ workDir, ...o }) => flow.explore(workDir, o));
 

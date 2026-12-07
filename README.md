@@ -45,7 +45,15 @@
   - 可选引擎 [fastroute](https://github.com/parisxmas/fastroute)（Rust 移植版，`engine: "fastroute"`，同样按需下载）。用自己的二进制：设置 `FREEROUTING_CLI` / `FASTROUTE`。旧的 Freerouting 2.1.0 jar 与 Java 运行器已移除，`FREEROUTING_JAR` / `FREEROUTING_JAVA` / `JAVA21_HOME` 不再生效（设置了会在结果的 `warnings` 里提示）。
   - 选择引擎：`engine` 参数（`freerouting` | `fastroute`），或 `floorplan.json` 的 `"router"`，或环境变量 `PCB_FLOW_ROUTER`。`optimize: false` 只布线不优化（RC4 约 1 分钟，结果确定），适合快速试布和 `pcb_flow_explore` 排序；`timeoutSec` 是时间预算，到时布线器停下并写出当前最好结果。
   - 平面：`dsn_prep.py` 把 `floorplan.json` 的 `pours` 声明为 DSN 平面，默认 `"dsn_planes": "solid"`（只放铺铜的内层标为电源层，不走信号线），电源/地网络改为「短线 + 过孔进平面」。`"shared"` 只声明平面，`"off"` 恢复旧行为。
-- **可选（使用 `pcb_flow_analyze` 布局反馈时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
+  - 多次试布取最好：`seeds: N`（Freerouting）用 N 种布线顺序并行布线，留下最好的一次。多核机器上 4–8 次和布一次的时间差不多。布线结果随布线顺序变化很大：RC4 上同样的参数，不同顺序的综合分相差约 25%。
+    - `pcb_flow_autoroute` / `pcb_flow_explore` 用 free-router 的质量分比较（越低越好，指标与 `free-router bench` 相同），需要安装 free-router；没装时按未布通 / 违规 / 过孔数比较。
+    - `pcb_flow_route_dsn` 没有板子数据，始终按未布通 / 违规 / 过孔数比较。
+    - 结果里的 `runs` 列出每一次的数据。
+  - Freerouting 参数：默认 `scoring.default_undesired_direction_trace_cost=1.25`（Freerouting 自带的默认值为 2.5）。
+    - 在 free-router 评测集（RC4 / H723，4 层带平面）上，换了多种布线顺序都比 2.5 少 16–18% 信号过孔、线长短 3–5%。
+    - 可用 `floorplan.json` 的 `"router_params"` 或调用参数 `routerParams` 覆盖或追加，例如 `{"autorouter.priority_net_classes": "USB_DP,USB_DM"}` 让关键网络先布、不被拆线（`dsn_prep.py` 给每个网络单独建了同名网络类）。
+    - 可用的设置见 Freerouting 的 [settings.md](https://github.com/freerouting/freerouting/blob/v2.6.0/docs/settings.md)。
+- **可选（使用 `pcb_flow_analyze` 布局反馈，以及 `seeds` 多次试布打分时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
 
 ### 安装步骤
 
