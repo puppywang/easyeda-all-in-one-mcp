@@ -1681,6 +1681,39 @@ flowTool("pcb_flow_snapshot", "Render PCB view to PNG",
 
 flowTool("pcb_flow_save", "Save the active PCB", "pcb_Document.save() on the active PCB document.", {}, () => flow.save());
 
+const flowMove = z.object({ ref: z.string(), x: z.number(), y: z.number(), rot: z.number().optional() });
+
+server.registerTool("pcb_flow_analyze", {
+  title: "Routability feedback for placement (free-router)",
+  description: "Snapshot the live PCB (board, tracks, DSN) and run the free-router analyser. Returns a Markdown summary for the " +
+    "placement agent: metrics (crossings, vias, unrouted, congestion, decap/crystal distance, diff-pair skew) and issues with " +
+    "region, nets, blamed components + why, and suggested moves {ref,x,y,rot} whose gain was verified on a copy (proxy: " +
+    "crossings / wire length / congestion; negative gain = better), plus proposed persistent rules (near, orient, keepout, " +
+    "reserve_channel, diff_pair) to fold into floorplan.json. Loop: analyze -> pick moves -> analyze with `moves` (offline what-if, " +
+    "nothing written to the editor) -> pcb_flow_apply_moves -> re-route -> analyze with compareTo='previous'. " +
+    "Units: mil, board centre origin, y up. Report files go to <workDir>/work/analysis/<run>/ (report.json, summary.md, overlay.png).",
+  inputSchema: {
+    workDir,
+    refresh: z.boolean().optional().describe("re-read board/tracks/DSN from the editor first (default true; false = reuse work/ files, no editor needed)"),
+    preroute: z.boolean().optional().describe("ignore existing tracks: placement-only analysis"),
+    moves: z.array(flowMove).optional().describe("hypothetical moves applied offline before analysis (implies preroute)"),
+    compareTo: z.string().optional().describe("'previous' or a run directory: append a diff (resolved/new/worse issues, metric deltas)"),
+    top: z.number().optional().describe("issues in the summary (default 12)"),
+    whatif: z.boolean().optional().describe("evaluate move suggestions (default true; false is faster)"),
+  },
+}, async ({ workDir, ...o }) => {
+  try {
+    const r = await flow.analyze(workDir, o);
+    const brief = { out: r.out, files: r.files, issues: r.issues, rules: r.rules, diffAgainst: r.diffAgainst };
+    return text(r.summary + (r.diff ? "\n\n" + r.diff : "") + "\n\n```json\n" + JSON.stringify(brief, null, 1) + "\n```\n");
+  } catch (e) { return text({ error: e.message }); }
+});
+
+flowTool("pcb_flow_apply_moves", "Apply component moves in the editor",
+  "Move components by designator to absolute {x, y, rot} (mil, as in pcb_flow_analyze suggestions). Wipes tracks/vias/pours " +
+  "(routing is invalid after a placement change) and refreshes work/board.json. Re-route afterwards.",
+  { workDir, moves: z.array(flowMove) }, ({ workDir, moves }) => flow.applyMoves(workDir, moves));
+
 flowTool("pcb_flow_native_autoroute", "Autoroute using EasyEDA Pro built-in engine (no Java required)",
   "Run EasyEDA Pro V4.1+ pcb_Document.startAutoRouting (ultraFast in-browser or balanced/quality server job) and poll until done.",
   {

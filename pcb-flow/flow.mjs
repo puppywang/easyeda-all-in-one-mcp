@@ -304,6 +304,76 @@ export function makeFlow({ evalFn, cdpSend }) {
       await evalFn(`async () => { try { await window._EXTAPI_ROOT_.pcb_Document.cancelAutoJob(${JSON.stringify(jobId)}); } catch {} return true; }`).catch(() => {});
       throw new Error(`nativeAutoroute timed out after ${timeoutSec}s (jobId=${jobId}, lastStatus=${JSON.stringify(status)})`);
     },
+
+    // Routability feedback via free-router (separate Python package): attributed issues, verified
+    // move suggestions and proposed placement rules for the placement agent. Analysis runs offline in Python;
+    // with refresh=true the live board / tracks / DSN are snapshotted from the editor first.
+    async analyze(dir, { refresh = true, preroute = false, moves, top = 12, out, compareTo, whatif = true, render = true,
+      timeoutSec = 300 } = {}) {
+      const files = { board: w(dir, "board.json"), tracks: w(dir, "tracks.json"), dsn: w(dir, "analyze.dsn") };
+      if (refresh) {
+        await flow.readBoard(dir);
+        if (!preroute) writeFileSync(files.tracks, JSON.stringify(await run("read_tracks.js")));
+        const { text } = await run("export_dsn.js");
+        writeFileSync(files.dsn, text);
+      }
+      if (!existsSync(files.board)) throw new Error(`${files.board} missing: run with refresh=true or pcb_flow_read_board first`);
+      if (!existsSync(files.dsn)) files.dsn = [w(dir, "route.dsn"), w(dir, "route_raw.dsn")].find(existsSync) || files.dsn;
+      const runsDir = w(dir, "analysis");
+      mkdirSync(runsDir, { recursive: true });
+      const latestFile = join(runsDir, "latest.txt");
+      const previous = existsSync(latestFile) ? readFileSync(latestFile, "utf-8").trim() : null;
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+      const outDir = out || join(runsDir, stamp + (moves?.length ? "-moves" : preroute ? "-pre" : ""));
+      const args = ["analyze", "--board", files.board, "--out", outDir, "--top", String(top), "--json"];
+      if (existsSync(join(dir, "floorplan.json"))) args.push("--floorplan", join(dir, "floorplan.json"));
+      if (existsSync(files.dsn)) args.push("--dsn", files.dsn);
+      if (!preroute && existsSync(files.tracks)) args.push("--tracks", files.tracks);
+      if (moves?.length) {
+        const mf = join(outDir + ".moves.json");
+        writeFileSync(mf, JSON.stringify(moves, null, 1));
+        args.push("--moves", mf);
+      }
+      if (!whatif) args.push("--no-whatif");
+      if (!render) args.push("--no-render");
+      const brief = JSON.parse(freeRouter(args, timeoutSec));
+      const res = { ...brief, summary: readFileSync(brief.files.summary, "utf-8") };
+      const base = compareTo === "previous" ? previous : compareTo;
+      if (base && existsSync(join(base, "report.json"))) {
+        res.diffAgainst = base;
+        res.diff = freeRouter(["diff", base, outDir], 60);
+      }
+      // only real board states become the "previous" baseline, not hypothetical move sets
+      if (!moves?.length) writeFileSync(latestFile, outDir);
+      return res;
+    },
+
+    // Move components by designator (x, y, rot as reported by pcb_flow_analyze suggestions). Like
+    // applyPlacement this wipes tracks/vias/pours, because routing is invalid after a placement change.
+    async applyMoves(dir, moves) {
+      const place = Object.fromEntries(moves.map((m) => [m.ref, { x: m.x, y: m.y, rot: m.rot ?? 0 }]));
+      const res = await run("apply_place.js", { place });
+      await flow.readBoard(dir);
+      return { moved: moves.length, ...res };
+    },
   };
   return flow;
+}
+
+// Run the free-router CLI. Found via FREE_ROUTER_HOME (repo checkout) or an installed `free_router` package.
+function freeRouter(args, timeoutSec = 300) {
+  const home = process.env.FREE_ROUTER_HOME || "";
+  const boot = "import sys; h = sys.argv[1]; h and sys.path.insert(0, h); " +
+    "from free_router.cli import main; sys.exit(main(sys.argv[2:]))";
+  const p = spawnSync(PY, ["-I", "-c", boot, home, ...args],
+    { encoding: "utf-8", timeout: timeoutSec * 1000, maxBuffer: 64 << 20, env: { ...process.env, PYTHONIOENCODING: "utf-8" } });
+  if (p.error) throw new Error(`free-router failed to start: ${p.error.message}`);
+  if (p.status !== 0) {
+    const err = (p.stderr || "").slice(-1500);
+    if (/No module named 'free_router'/.test(err)) {
+      throw new Error("free-router not found: `pip install -e <free-router checkout>` or set FREE_ROUTER_HOME to the checkout");
+    }
+    throw new Error(`free-router ${args[0]} failed: ${err}`);
+  }
+  return p.stdout;
 }

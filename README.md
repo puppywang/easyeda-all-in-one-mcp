@@ -41,6 +41,7 @@
 - **Node.js `>= 20`**
 - **Python `>= 3.10`**（仅用标准库运行 `pcb-flow` 布局/铺铜计算；运行 `inventory/sync_orders.py` 在线拉取订单时额外需要 `pip install requests`）
 - **可选（使用本地 Freerouting 时需要）**：**JDK `21+`** 与 `freerouting-2.1.0.jar`（`flow.mjs` 内置 `findJava21()` 会自动按优先级探测 `FREEROUTING_JAVA`、`JAVA21_HOME`、`%LOCALAPPDATA%\easyeda-mcp\jdk-21`、系统安装目录及 `PATH`）。若不安装 Java 21，也可直接调用新增的 `pcb_flow_native_autoroute` 驱动 EasyEDA Pro V4.1+ 内置极速布线引擎完成无 Java 自动布线。
+- **可选（使用 `pcb_flow_analyze` 布局反馈时需要）**：free-router 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
 
 ### 安装步骤
 
@@ -79,7 +80,7 @@ npm install
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_connect_pins`, `sch_draw_section`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参、分区框架绘制、共享母线与正交直连、全线段防碰撞批量连线、图元重构网表、结构化 DRC、无头转 PCB |
 | **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
-| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_export_fab` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting / 立创EDA原生双引擎自动布线、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL 一键导出 |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_apply_moves`, `pcb_export_fab` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting / 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL 一键导出 |
 
 ---
 
