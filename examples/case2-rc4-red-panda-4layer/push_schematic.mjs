@@ -9,18 +9,61 @@ const MCP_ENTRY = path.join(REPO_ROOT, "src", "index.js");
 const ENV_OVERRIDES = {};
 
 const DIR = import.meta.dirname;
+const IMG_DIR = path.join(DIR, "pcb_work", "img");
 const REPORT_OUT = path.join(DIR, ".lceda_build_report.json");
 
-// Inventory-first BOM (matches LCSC owned inventory + verified EasyEDA LCSC IDs)
+// ---------------------------------------------------------------------------
+// 86-part BOM & exact 320 pin->net specification (arranged in 6 readable blocks)
+// Note on EasyEDA Pro schematic rotation:
+//   - Most 2-pin passives (R/C/L1/D1/D4/D5) have native Pin1=(-20,0), Pin2=(+20,0).
+//     rot=90 rotates Pin1 UP (0,+20) and Pin2 DOWN (0,-20); rot=180 flips Pin2 LEFT, Pin1 RIGHT.
+//   - C2/C3/C4 (C380322) natively have Pin1=(0,-20), Pin2=(0,+20), so rot=180 puts Pin1 UP, Pin2 DOWN.
+// ---------------------------------------------------------------------------
 const PARTS_SPEC = [
-  // ---- Block 1: MCU Core (centered around x=0, y=0) ----
+  // ================= SECTION 1: Decoupling, XTAL, Reset/Boot0, SWD, LEDs (x=-2650..-820, y=-800..760) =================
+  // 10x 100nF + 4.7uF + FB1 (horizontal @ y=600) + 100nF analog
+  ...Array.from({ length: 10 }, (_, i) => ({
+    ref: `C${7 + i}`, lcsc: "C6119867", label: "100nF",
+    x: -2520 + i * 110, y: 530, rot: 90,
+    pins: { 1: "+3V3", 2: "GND" },
+  })),
+  { ref: "C17", lcsc: "C6119855", label: "4.7uF", x: -1420, y: 530, rot: 90, pins: { 1: "+3V3", 2: "GND" } },
+  { ref: "FB1", lcsc: "C1017", label: "600R@100MHz", x: -1240, y: 600, rot: 0, pins: { 1: "+3V3", 2: "+3V3_A" } },
+  { ref: "C18", lcsc: "C6119867", label: "100nF", x: -1020, y: 530, rot: 90, pins: { 1: "+3V3_A", 2: "GND" } },
+
+  // 25 MHz crystal Y1 + load caps C19/C20
+  { ref: "Y1", lcsc: "C5128508", label: "25MHz", x: -2220, y: 260, rot: 0, pins: { 1: "HSE_IN", 2: "GND", 3: "HSE_OUT", 4: "GND" } },
+  { ref: "C19", lcsc: "C18220911", label: "22pF", x: -2340, y: 140, rot: 90, pins: { 1: "HSE_IN", 2: "GND" } },
+  { ref: "C20", lcsc: "C18220911", label: "22pF", x: -2060, y: 140, rot: 90, pins: { 1: "HSE_OUT", 2: "GND" } },
+
+  // Reset (R1 + C21 + SW2)
+  { ref: "R1", lcsc: "C2906995", label: "15k", x: -1640, y: 260, rot: 90, pins: { 1: "+3V3", 2: "NRST" } },
+  { ref: "C21", lcsc: "C6119867", label: "100nF", x: -1440, y: 100, rot: 90, pins: { 1: "NRST", 2: "GND" } },
+  { ref: "SW2", lcsc: "C2888427", label: "RESET", x: -1200, y: 120, rot: 0, pins: { 1: "NRST", 2: "NRST", 3: "GND", 4: "GND" } },
+
+  // Boot0 (SW1 + R2)
+  { ref: "SW1", lcsc: "C2888427", label: "BOOT0", x: -1360, y: -140, rot: 0, pins: { 1: "+3V3", 2: "+3V3", 3: "BOOT0", 4: "BOOT0" } },
+  { ref: "R2", lcsc: "C2906995", label: "15k", x: -1640, y: -230, rot: 90, pins: { 1: "BOOT0", 2: "GND" } },
+
+  // SWD 4P Header
+  { ref: "J4", lcsc: "C2691448", label: "SWD_4P", x: -2220, y: -480, rot: 0, pins: { 1: "+3V3", 2: "SWDIO", 3: "SWCLK", 4: "GND" } },
+
+  // 3x Active-Low LEDs: +3V3 -> R(2->1) -> D(2->1) -> LED_x port
+  { ref: "R3", lcsc: "C22104", label: "330R", x: -1580, y: -420, rot: 180, pins: { 1: "LED_R_A", 2: "+3V3" } },
+  { ref: "D1", lcsc: "C52676007", label: "LED_RED", x: -1340, y: -420, rot: 180, pins: { 1: "LED_R", 2: "LED_R_A" } },
+  { ref: "R4", lcsc: "C22104", label: "330R", x: -1580, y: -530, rot: 180, pins: { 1: "LED_G_A", 2: "+3V3" } },
+  { ref: "D2", lcsc: "C52676007", label: "LED_GRN", x: -1340, y: -530, rot: 180, pins: { 1: "LED_G", 2: "LED_G_A" } },
+  { ref: "R5", lcsc: "C22104", label: "330R", x: -1580, y: -640, rot: 180, pins: { 1: "LED_B_A", 2: "+3V3" } },
+  { ref: "D3", lcsc: "C52676007", label: "LED_BLU", x: -1340, y: -640, rot: 180, pins: { 1: "LED_B", 2: "LED_B_A" } },
+
+  // ================= SECTION 2: MCU Core (U1 @ 0,0 + SMPS L1/C2..C5 + C1/C6) (x=-760..760, y=-800..760) =================
   { ref: "U1", lcsc: "C730156", label: "STM32H725ZGT6", x: 0, y: 0, rot: 0,
     pins: {
       1: "LED_B", 2: "LED_G", 3: "LED_R",
       6: "GND", 7: "+3V3", 8: "+3V3",
       12: "GND", 13: "+3V3", 14: "GND", 15: "VLX_SMPS", 16: "+3V3", 17: "VCORE",
       18: "GND", 19: "+3V3",
-      21: "GND", 22: "GND", 23: "GND", 24: "GND", // PF7-PF10 -> GND (Red Panda HW_TYPE)
+      21: "GND", 22: "GND", 23: "GND", 24: "GND",
       25: "HSE_IN", 26: "HSE_OUT", 27: "NRST",
       32: "+3V3", 33: "GND", 34: "GND", 35: "+3V3_A", 36: "+3V3_A",
       38: "HARNESS_SBU2", 41: "GND", 42: "+3V3",
@@ -38,138 +81,104 @@ const PARTS_SPEC = [
       140: "VCORE", 141: "GND", 142: "+3V3", 143: "+3V3", 144: "+3V3",
     }
   },
-  // SMPS inductor L1 & core caps C1-C6 (L1 horizontal, C2/C3/C4 vertical side-by-side!)
-  { ref: "L1", lcsc: "C19734", label: "2.2uH", x: -450, y: 260, pins: { 1: "VLX_SMPS", 2: "VCORE" } },
-  { ref: "C1", lcsc: "C7467048", label: "1uF", x: 450, y: -260, pins: { 1: "VDD33USB_CAP", 2: "GND" } },
-  { ref: "C2", lcsc: "C380322", label: "2.2uF", x: -580, y: 120, pins: { 1: "VCORE", 2: "GND" } },
-  { ref: "C3", lcsc: "C380322", label: "2.2uF", x: -480, y: 120, pins: { 1: "VCORE", 2: "GND" } },
-  { ref: "C4", lcsc: "C380322", label: "2.2uF", x: -380, y: 120, pins: { 1: "VCORE", 2: "GND" } },
-  { ref: "C5", lcsc: "C6119815", label: "10uF", x: -450, y: -40, pins: { 1: "VCORE", 2: "GND" } },
-  { ref: "C6", lcsc: "C6119855", label: "4.7uF", x: -450, y: -140, pins: { 1: "+3V3", 2: "GND" } },
+  // L1 directly left of U1.15 (VLX_SMPS = -90, 215), rot=180 so Pin 1 is RIGHT (-280,215)
+  { ref: "L1", lcsc: "C19734", label: "2.2uH", x: -300, y: 215, rot: 180, pins: { 1: "VLX_SMPS", 2: "VCORE" } },
+  // C2, C3, C4 (vertical native, rot=180 -> Pin1 UP, Pin2 DOWN) + C5 (rot=90 -> Pin1 UP, Pin2 DOWN)
+  { ref: "C2", lcsc: "C380322", label: "2.2uF", x: -670, y: 310, rot: 180, pins: { 1: "VCORE", 2: "GND" } },
+  { ref: "C3", lcsc: "C380322", label: "2.2uF", x: -580, y: 310, rot: 180, pins: { 1: "VCORE", 2: "GND" } },
+  { ref: "C4", lcsc: "C380322", label: "2.2uF", x: -490, y: 310, rot: 180, pins: { 1: "VCORE", 2: "GND" } },
+  { ref: "C5", lcsc: "C6119815", label: "10uF", x: -400, y: 310, rot: 90, pins: { 1: "VCORE", 2: "GND" } },
+  { ref: "C6", lcsc: "C6119855", label: "4.7uF", x: -520, y: -320, rot: 90, pins: { 1: "+3V3", 2: "GND" } },
+  // C1 directly beside U1.91 (VDD33USB_CAP = +90, -175)
+  { ref: "C1", lcsc: "C7467048", label: "1uF", x: 340, y: -220, rot: 90, pins: { 1: "VDD33USB_CAP", 2: "GND" } },
 
-  // ---- Block 2: Decoupling, Crystal, Reset/Boot, SWD, Status LEDs (left side x=-1600..-700) ----
-  ...Array.from({ length: 10 }, (_, i) => ({
-    ref: `C${7 + i}`, lcsc: "C6119867", label: "100nF",
-    x: -1450 + (i % 5) * 180, y: 420 - Math.floor(i / 5) * 90,
-    pins: { 1: "+3V3", 2: "GND" },
-  })),
-  { ref: "C17", lcsc: "C6119855", label: "4.7uF", x: -1450, y: 240, pins: { 1: "+3V3", 2: "GND" } },
-  { ref: "FB1", lcsc: "C1017", label: "600R@100MHz", x: -1200, y: 240, pins: { 1: "+3V3", 2: "+3V3_A" } },
-  { ref: "C18", lcsc: "C6119867", label: "100nF", x: -950, y: 240, pins: { 1: "+3V3_A", 2: "GND" } },
+  // ================= SECTION 3: Automotive Power Tree & VBAT Divider (x=820..2620, y=140..760) =================
+  { ref: "D4", lcsc: "C266686", label: "SMF16A", x: 1020, y: 450, rot: 90, pins: { 1: "+12V_RAW", 2: "GND" } },
+  { ref: "D5", lcsc: "C5200096", label: "SS54", x: 1180, y: 540, rot: 180, pins: { 2: "+12V_RAW", 1: "+12V_VIN" } },
+  { ref: "C22", lcsc: "C6119815", label: "10uF/25V", x: 1320, y: 440, rot: 90, pins: { 1: "+12V_VIN", 2: "GND" } },
+  { ref: "R8", lcsc: "C25803", label: "100k", x: 1450, y: 430, rot: 90, pins: { 1: "+12V_VIN", 2: "VOLT_S" } },
+  { ref: "R9", lcsc: "C25804", label: "10k", x: 1450, y: 310, rot: 90, pins: { 1: "VOLT_S", 2: "GND" } },
+  { ref: "U7", lcsc: "C41361052", label: "K7805M-1000R3", x: 1640, y: 535, rot: 0, pins: { 1: "+12V_VIN", 2: "GND", 3: "+5V_BUCK" } },
+  { ref: "C24", lcsc: "C6119868", label: "22uF", x: 1760, y: 440, rot: 90, pins: { 1: "+5V_BUCK", 2: "GND" } },
+  { ref: "D6", lcsc: "C5200096", label: "SS54", x: 1900, y: 540, rot: 180, pins: { 2: "+5V_BUCK", 1: "+5V_SYS" } },
+  { ref: "D7", lcsc: "C5200096", label: "SS54", x: 1900, y: 380, rot: 180, pins: { 2: "+5V_USB", 1: "+5V_SYS" } },
+  { ref: "C26", lcsc: "C6119867", label: "100nF", x: 2040, y: 440, rot: 90, pins: { 1: "+5V_SYS", 2: "GND" } },
+  { ref: "U8", lcsc: "C351784", label: "AMS1117-3.3", x: 2220, y: 550, rot: 0, pins: { 1: "GND", 2: "+3V3", 3: "+5V_SYS", 4: "+3V3" } },
+  { ref: "C25", lcsc: "C6119815", label: "10uF", x: 2420, y: 440, rot: 90, pins: { 1: "+3V3", 2: "GND" } },
 
-  // 25 MHz crystal Y1 + 22pF load caps
-  { ref: "Y1", lcsc: "C5128508", label: "25MHz", x: -1350, y: 60, pins: { 1: "HSE_IN", 2: "GND", 3: "HSE_OUT", 4: "GND" } },
-  { ref: "C19", lcsc: "C18220911", label: "22pF", x: -1350, y: -50, pins: { 1: "HSE_IN", 2: "GND" } },
-  { ref: "C20", lcsc: "C18220911", label: "22pF", x: -1150, y: -50, pins: { 1: "HSE_OUT", 2: "GND" } },
-
-  // Reset & Boot0
-  { ref: "R1", lcsc: "C2906995", label: "15k", x: -1450, y: -190, pins: { 1: "+3V3", 2: "NRST" } },
-  { ref: "C21", lcsc: "C6119867", label: "100nF", x: -1250, y: -190, pins: { 1: "NRST", 2: "GND" } },
-  { ref: "SW2", lcsc: "C2888427", label: "RESET", x: -1050, y: -190, pins: { 1: "NRST", 2: "NRST", 3: "GND", 4: "GND" } },
-  { ref: "R2", lcsc: "C2906995", label: "15k", x: -1450, y: -300, pins: { 1: "BOOT0", 2: "GND" } },
-  { ref: "SW1", lcsc: "C2888427", label: "BOOT0", x: -1050, y: -300, pins: { 1: "+3V3", 2: "+3V3", 3: "BOOT0", 4: "BOOT0" } },
-
-  // SWD 4P Header
-  { ref: "J4", lcsc: "C2691448", label: "SWD_4P", x: -1450, y: -430, pins: { 1: "+3V3", 2: "SWDIO", 3: "SWCLK", 4: "GND" } },
-
-  // 3x Owned 0603 Status LEDs (active-LOW cathode=1 -> LED_x, anode=2 -> LED_x_A -> R3/R4/R5 330R -> +3V3)
-  { ref: "D1", lcsc: "C52676007", label: "LED_RED", x: -1100, y: -430, pins: { 1: "LED_R", 2: "LED_R_A" } },
-  { ref: "R3", lcsc: "C22104", label: "330R", x: -900, y: -430, pins: { 1: "LED_R_A", 2: "+3V3" } },
-  { ref: "D2", lcsc: "C52676007", label: "LED_GRN", x: -1100, y: -510, pins: { 1: "LED_G", 2: "LED_G_A" } },
-  { ref: "R4", lcsc: "C22104", label: "330R", x: -900, y: -510, pins: { 1: "LED_G_A", 2: "+3V3" } },
-  { ref: "D3", lcsc: "C52676007", label: "LED_BLU", x: -1100, y: -590, pins: { 1: "LED_B", 2: "LED_B_A" } },
-  { ref: "R5", lcsc: "C22104", label: "330R", x: -900, y: -590, pins: { 1: "LED_B_A", 2: "+3V3" } },
-
-  // ---- Block 3: Automotive Power + USB-C (top right x=750..1650, y=200..650) ----
-  { ref: "D4", lcsc: "C266686", label: "SMF16A", x: 750, y: 580, pins: { 1: "+12V_RAW", 2: "GND" } },
-  { ref: "D5", lcsc: "C5200096", label: "SS54", x: 960, y: 580, pins: { 2: "+12V_RAW", 1: "+12V_VIN" } },
-  { ref: "C22", lcsc: "C6119815", label: "10uF/25V", x: 1150, y: 580, pins: { 1: "+12V_VIN", 2: "GND" } },
-  { ref: "U7", lcsc: "C41361052", label: "K7805M-1000R3", x: 1380, y: 580, pins: { 1: "+12V_VIN", 2: "GND", 3: "+5V_BUCK" } },
-  { ref: "C24", lcsc: "C6119868", label: "22uF", x: 1600, y: 580, pins: { 1: "+5V_BUCK", 2: "GND" } },
-  { ref: "D6", lcsc: "C5200096", label: "SS54", x: 750, y: 440, pins: { 2: "+5V_BUCK", 1: "+5V_SYS" } },
-  { ref: "D7", lcsc: "C5200096", label: "SS54", x: 960, y: 440, pins: { 2: "+5V_USB", 1: "+5V_SYS" } },
-  { ref: "C26", lcsc: "C6119867", label: "100nF", x: 1150, y: 440, pins: { 1: "+5V_SYS", 2: "GND" } },
-  { ref: "U8", lcsc: "C351784", label: "AMS1117-3.3", x: 1380, y: 440, pins: { 1: "GND", 2: "+3V3", 3: "+5V_SYS", 4: "+3V3" } },
-  { ref: "C25", lcsc: "C6119815", label: "10uF", x: 1600, y: 440, pins: { 1: "+3V3", 2: "GND" } },
-
-  // Battery ADC divider 11:1 (100k / 10k)
-  { ref: "R8", lcsc: "C25803", label: "100k", x: 750, y: 310, pins: { 1: "+12V_VIN", 2: "VOLT_S" } },
-  { ref: "R9", lcsc: "C25804", label: "10k", x: 950, y: 310, pins: { 1: "VOLT_S", 2: "GND" } },
-
-  // USB-C 16P + CC Rd (4.7k owned) + Shunt ESD U9 (C19170931) + 22R series R12/R13
-  { ref: "J3", lcsc: "C2765186", label: "TYPE-C-16P", x: 800, y: 80,
+  // ================= SECTION 4: USB-C 16P + ESD + CC + 22R (x=820..2040, y=-340..70) =================
+  { ref: "J3", lcsc: "C2765186", label: "TYPE-C-16P", x: 990, y: -120, rot: 0,
     pins: {
       A1B12: "GND", B1A12: "GND", 13: "GND", 14: "GND",
       A4B9: "+5V_USB", B4A9: "+5V_USB",
       A5: "USBC_CC1", B5: "USBC_CC2",
       A6: "USB_DP_CON", B6: "USB_DP_CON",
       A7: "USB_DM_CON", B7: "USB_DM_CON",
-      // A8/B8 SBU left unconnected at USB-C; onboard SBU1/2 directly sense RC4 ignition/orientation
     }
   },
-  { ref: "R10", lcsc: "C25900", label: "4.7k", x: 1120, y: 160, pins: { 1: "USBC_CC1", 2: "GND" } },
-  { ref: "R11", lcsc: "C25900", label: "4.7k", x: 1320, y: 160, pins: { 1: "USBC_CC2", 2: "GND" } },
-  { ref: "U9", lcsc: "C19170931", label: "USBLC6-4SC6Y-ES", x: 1120, y: 30,
+  { ref: "U9", lcsc: "C19170931", label: "USBLC6-4SC6Y-ES", x: 1420, y: -120, rot: 0,
     pins: { 1: "USB_DP_CON", 2: "GND", 3: "USB_DM_CON", 4: "USBC_CC1", 5: "+5V_USB", 6: "USBC_CC2" }
   },
-  { ref: "R12", lcsc: "C22356629", label: "22R", x: 1420, y: 60, pins: { 1: "USB_DP_CON", 2: "USB_DP" } },
-  { ref: "R13", lcsc: "C22356629", label: "22R", x: 1420, y: -20, pins: { 1: "USB_DM_CON", 2: "USB_DM" } },
+  { ref: "R12", lcsc: "C22356629", label: "22R", x: 1780, y: -60, rot: 0, pins: { 1: "USB_DP_CON", 2: "USB_DP" } },
+  { ref: "R13", lcsc: "C22356629", label: "22R", x: 1780, y: -140, rot: 0, pins: { 1: "USB_DM_CON", 2: "USB_DM" } },
+  { ref: "R10", lcsc: "C25900", label: "4.7k", x: 1680, y: -230, rot: 90, pins: { 1: "USBC_CC1", 2: "GND" } },
+  { ref: "R11", lcsc: "C25900", label: "4.7k", x: 1840, y: -230, rot: 90, pins: { 1: "USBC_CC2", 2: "GND" } },
 
-  // ---- Block 4: 3x CAN-FD Transceivers + PESD1CAN + Decoupling (bottom center x=700..1550, y=-220..-620) ----
-  // Bus 0: Car side F-CAN A
-  { ref: "U2", lcsc: "C1852061", label: "TCAN1044VDRQ1", x: 900, y: -240,
+  // ================= SECTION 5: 3x CAN-FD Transceivers + PESD1CAN (x=820..2040, y=-1240..-390) =================
+  // Channel 0: Car F-CAN A
+  { ref: "U2", lcsc: "C1852061", label: "TCAN1044VDRQ1", x: 1380, y: -560, rot: 0,
     pins: { 1: "CAN1_TX", 2: "GND", 3: "+5V_SYS", 4: "CAN1_RX", 5: "+3V3", 6: "CAN0_L", 7: "CAN0_H", 8: "CAN1_STB" }
   },
-  { ref: "R14", lcsc: "C2906995", label: "15k", x: 680, y: -200, pins: { 1: "+3V3", 2: "CAN1_STB" } },
-  { ref: "C27", lcsc: "C6119867", label: "100nF", x: 680, y: -270, pins: { 1: "+5V_SYS", 2: "GND" } },
-  { ref: "C28", lcsc: "C6119867", label: "100nF", x: 1140, y: -200, pins: { 1: "+3V3", 2: "GND" } },
-  { ref: "D8", lcsc: "C143073", label: "PESD1CAN", x: 1360, y: -240, pins: { 1: "CAN0_H", 2: "CAN0_L", 3: "GND" } },
+  { ref: "C27", lcsc: "C6119867", label: "100nF", x: 1120, y: -610, rot: 90, pins: { 1: "+5V_SYS", 2: "GND" } },
+  { ref: "C28", lcsc: "C6119867", label: "100nF", x: 1580, y: -610, rot: 90, pins: { 1: "+3V3", 2: "GND" } },
+  { ref: "R14", lcsc: "C2906995", label: "15k", x: 1580, y: -490, rot: 90, pins: { 1: "+3V3", 2: "CAN1_STB" } },
+  { ref: "D8", lcsc: "C143073", label: "PESD1CAN", x: 1800, y: -610, rot: 180, pins: { 1: "CAN0_H", 2: "CAN0_L", 3: "GND" } },
 
-  // Bus 2: Camera side F-CAN A
-  { ref: "U3", lcsc: "C1852061", label: "TCAN1044VDRQ1", x: 900, y: -440,
+  // Channel 2: Camera F-CAN A
+  { ref: "U3", lcsc: "C1852061", label: "TCAN1044VDRQ1", x: 1380, y: -820, rot: 0,
     pins: { 1: "CAN2_TX", 2: "GND", 3: "+5V_SYS", 4: "CAN2_RX", 5: "+3V3", 6: "CAN2_L", 7: "CAN2_H", 8: "CAN2_STB" }
   },
-  { ref: "R15", lcsc: "C2906995", label: "15k", x: 680, y: -400, pins: { 1: "+3V3", 2: "CAN2_STB" } },
-  { ref: "C29", lcsc: "C6119867", label: "100nF", x: 680, y: -470, pins: { 1: "+5V_SYS", 2: "GND" } },
-  { ref: "C30", lcsc: "C6119867", label: "100nF", x: 1140, y: -400, pins: { 1: "+3V3", 2: "GND" } },
-  { ref: "D9", lcsc: "C143073", label: "PESD1CAN", x: 1360, y: -440, pins: { 1: "CAN2_H", 2: "CAN2_L", 3: "GND" } },
+  { ref: "C29", lcsc: "C6119867", label: "100nF", x: 1120, y: -870, rot: 90, pins: { 1: "+5V_SYS", 2: "GND" } },
+  { ref: "C30", lcsc: "C6119867", label: "100nF", x: 1580, y: -870, rot: 90, pins: { 1: "+3V3", 2: "GND" } },
+  { ref: "R15", lcsc: "C2906995", label: "15k", x: 1580, y: -750, rot: 90, pins: { 1: "+3V3", 2: "CAN2_STB" } },
+  { ref: "D9", lcsc: "C143073", label: "PESD1CAN", x: 1800, y: -870, rot: 180, pins: { 1: "CAN2_H", 2: "CAN2_L", 3: "GND" } },
 
-  // Bus 1: Radar ACC-CAN
-  { ref: "U4", lcsc: "C1852061", label: "TCAN1044VDRQ1", x: 900, y: -640,
+  // Channel 1: Radar ACC-CAN
+  { ref: "U4", lcsc: "C1852061", label: "TCAN1044VDRQ1", x: 1380, y: -1080, rot: 0,
     pins: { 1: "CAN3_TX", 2: "GND", 3: "+5V_SYS", 4: "CAN3_RX", 5: "+3V3", 6: "CAN1_L", 7: "CAN1_H", 8: "CAN3_STB" }
   },
-  { ref: "R16", lcsc: "C2906995", label: "15k", x: 680, y: -600, pins: { 1: "+3V3", 2: "CAN3_STB" } },
-  { ref: "C31", lcsc: "C6119867", label: "100nF", x: 680, y: -670, pins: { 1: "+5V_SYS", 2: "GND" } },
-  { ref: "C32", lcsc: "C6119867", label: "100nF", x: 1140, y: -600, pins: { 1: "+3V3", 2: "GND" } },
-  { ref: "D10", lcsc: "C143073", label: "PESD1CAN", x: 1360, y: -640, pins: { 1: "CAN1_H", 2: "CAN1_L", 3: "GND" } },
+  { ref: "C31", lcsc: "C6119867", label: "100nF", x: 1120, y: -1130, rot: 90, pins: { 1: "+5V_SYS", 2: "GND" } },
+  { ref: "C32", lcsc: "C6119867", label: "100nF", x: 1580, y: -1130, rot: 90, pins: { 1: "+3V3", 2: "GND" } },
+  { ref: "R16", lcsc: "C2906995", label: "15k", x: 1580, y: -1010, rot: 90, pins: { 1: "+3V3", 2: "CAN3_STB" } },
+  { ref: "D10", lcsc: "C143073", label: "PESD1CAN", x: 1800, y: -1130, rot: 180, pins: { 1: "CAN1_H", 2: "CAN1_L", 3: "GND" } },
 
-  // ---- Block 5: DG419 Fail-Safe Solid-State Intercept & SBU/IGN Logic (x=1900..2550, y=550..-550) ----
-  { ref: "U5", lcsc: "C2673265", label: "DG419LEDY-T1-GE4", x: 2050, y: 520,
+  // ================= SECTION 6: DG419 Fail-Safe + SBU/IGN + Nidec 20P Harness (x=2100..3880, y=-1240..70) =================
+  { ref: "U5", lcsc: "C2673265", label: "DG419LEDY-T1-GE4", x: 2340, y: -80, rot: 0,
     pins: { 1: "CAN2_H", 2: "CAN0_H", 3: "GND", 4: "+12V_VIN", 5: "+3V3", 6: "DG419_EN", 7: "GND", 8: "CAN2_H_TERM" }
   },
-  { ref: "U6", lcsc: "C2673265", label: "DG419LEDY-T1-GE4", x: 2050, y: 320,
+  { ref: "U6", lcsc: "C2673265", label: "DG419LEDY-T1-GE4", x: 2340, y: -320, rot: 0,
     pins: { 1: "CAN0_L", 2: "CAN2_L", 3: "GND", 4: "+12V_VIN", 5: "+3V3", 6: "DG419_EN", 7: "GND", 8: "CAN0_L_TERM" }
   },
-  { ref: "R17", lcsc: "C42396628", label: "120R", x: 2420, y: 560, pins: { 1: "CAN2_H_TERM", 2: "CAN2_L" } },
-  { ref: "R18", lcsc: "C42396628", label: "120R", x: 2420, y: 480, pins: { 1: "CAN2_H_TERM", 2: "CAN2_L" } },
-  { ref: "R19", lcsc: "C42396628", label: "120R_DNP", x: 2420, y: 320, pins: { 1: "CAN0_L_TERM", 2: "CAN0_H" } },
+  { ref: "R17", lcsc: "C42396628", label: "120R", x: 2660, y: -65, rot: 0, pins: { 1: "CAN2_H_TERM", 2: "CAN2_L" } },
+  { ref: "R18", lcsc: "C42396628", label: "120R", x: 2660, y: -145, rot: 0, pins: { 1: "CAN2_H_TERM", 2: "CAN2_L" } },
+  { ref: "R19", lcsc: "C42396628", label: "120R_DNP", x: 2660, y: -305, rot: 0, pins: { 1: "CAN0_L_TERM", 2: "CAN0_H" } },
 
   // SBU & Relay Control
-  { ref: "R20", lcsc: "C2933152", label: "160R", x: 1950, y: 120, pins: { 1: "HARNESS_SBU2", 2: "GND" } },
-  { ref: "R21", lcsc: "C2906995", label: "15k", x: 2150, y: 120, pins: { 1: "+3V3", 2: "RELAY_SBU1" } },
-  { ref: "R22", lcsc: "C2906995", label: "15k", x: 1950, y: -10, pins: { 1: "+3V3", 2: "RELAY_SBU2" } },
-  { ref: "Q2", lcsc: "C5296722", label: "AO3401", x: 2160, y: -10, pins: { 1: "RELAY_SBU2", 2: "+3V3", 3: "DG419_EN" } },
-  { ref: "R23", lcsc: "C2933152", label: "160R", x: 2400, y: -10, pins: { 1: "DG419_EN", 2: "GND" } },
+  { ref: "R20", lcsc: "C2933152", label: "160R", x: 2240, y: -560, rot: 0, pins: { 1: "HARNESS_SBU2", 2: "GND" } },
+  { ref: "R21", lcsc: "C2906995", label: "15k", x: 2240, y: -650, rot: 0, pins: { 1: "+3V3", 2: "RELAY_SBU1" } },
+  { ref: "R22", lcsc: "C2906995", label: "15k", x: 2560, y: -540, rot: 90, pins: { 1: "+3V3", 2: "RELAY_SBU2" } },
+  { ref: "Q2", lcsc: "C5296722", label: "AO3401", x: 2740, y: -620, rot: 0, pins: { 1: "RELAY_SBU2", 2: "+3V3", 3: "DG419_EN" } },
+  { ref: "R23", lcsc: "C2933152", label: "160R", x: 2880, y: -620, rot: 90, pins: { 1: "DG419_EN", 2: "GND" } },
 
-  // Ignition Sense (15k / 4.7k -> 3.4V gate @14.4V) -> Q1 (AO3400) -> 1k -> HARNESS_SBU1
-  { ref: "R24", lcsc: "C2906995", label: "15k", x: 1950, y: -210, pins: { 1: "IGN_12", 2: "IGN_GATE" } },
-  { ref: "R25", lcsc: "C25900", label: "4.7k", x: 1950, y: -310, pins: { 1: "IGN_GATE", 2: "GND" } },
-  { ref: "Q1", lcsc: "C5296723", label: "AO3400", x: 2160, y: -230, pins: { 1: "IGN_GATE", 2: "GND", 3: "IGN_PULL_D" } },
-  { ref: "R26", lcsc: "C2907113", label: "1k", x: 2400, y: -230, pins: { 1: "IGN_PULL_D", 2: "HARNESS_SBU1" } },
-  { ref: "D11", lcsc: "C5200096", label: "SS54", x: 2160, y: -410, pins: { 2: "IGN_12", 1: "+12V_RAW" } },
+  // Ignition Sense (D11 rot=0: Pin1=+12V_RAW left, Pin2=IGN_12 right -> R24 -> R25 -> Q1 -> R26)
+  { ref: "D11", lcsc: "C5200096", label: "SS54", x: 2280, y: -900, rot: 0, pins: { 1: "+12V_RAW", 2: "IGN_12" } },
+  { ref: "R24", lcsc: "C2906995", label: "15k", x: 2440, y: -980, rot: 90, pins: { 1: "IGN_12", 2: "IGN_GATE" } },
+  { ref: "R25", lcsc: "C25900", label: "4.7k", x: 2440, y: -1100, rot: 90, pins: { 1: "IGN_GATE", 2: "GND" } },
+  { ref: "Q1", lcsc: "C5296723", label: "AO3400", x: 2660, y: -1020, rot: 0, pins: { 1: "IGN_GATE", 2: "GND", 3: "IGN_PULL_D" } },
+  { ref: "R26", lcsc: "C2907113", label: "1k", x: 2840, y: -1000, rot: 0, pins: { 1: "IGN_PULL_D", 2: "HARNESS_SBU1" } },
 
-  // ---- Block 6: Honda Nidec 20P Car & Camera Connectors (far right x=3100, y=320 & -180) ----
-  { ref: "J1", lcsc: "C570496", label: "MX34020NF1_TO_CAR", x: 3100, y: 320,
+  // Nidec 20P Connectors stacked vertically (J1 top, J2 bottom -> direct harness passthrough wires!)
+  { ref: "J1", lcsc: "C570496", label: "MX34020NF1_TO_CAR", x: 3420, y: -240, rot: 0,
     pins: {
       2: "CAN0_H", 13: "CAN0_L",
       7: "CAN1_H", 18: "CAN1_L",
@@ -178,7 +187,7 @@ const PARTS_SPEC = [
       10: "+12V_RAW", 14: "GND", 19: "IGN_12",
     }
   },
-  { ref: "J2", lcsc: "C570496", label: "MX34020NF1_TO_CAM", x: 3100, y: -180,
+  { ref: "J2", lcsc: "C570496", label: "MX34020NF1_TO_CAM", x: 3420, y: -760, rot: 0,
     pins: {
       2: "CAN2_H", 13: "CAN2_L",
       7: "CAN1_H", 18: "CAN1_L",
@@ -247,7 +256,7 @@ function createMcpClient() {
     const res = await rpc("initialize", {
       protocolVersion: "2025-06-18",
       capabilities: {},
-      clientInfo: { name: "rc4-push", version: "0.2.0" },
+      clientInfo: { name: "rc4-push-readable", version: "0.7.0" },
     });
     notify("notifications/initialized", {});
     return res;
@@ -273,12 +282,15 @@ function createMcpClient() {
   }
 
   async function close() {
+    const exited = new Promise((resolve) => child.once("exit", resolve));
     try { child.stdin.end(); } catch {}
-    await new Promise((r) => setTimeout(r, 300));
-    try { child.kill(); } catch {}
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 8000))]);
+    if (child.exitCode === null) {
+      try { child.kill(); } catch {}
+    }
   }
 
-  return { init, rpc, callTool, close };
+  return { init, callTool, close };
 }
 
 function findDocs(projInfo) {
@@ -294,15 +306,9 @@ function findDocs(projInfo) {
 
 async function openTargetProject(mcp) {
   let info = null;
-  try {
-    info = await mcp.callTool("project_info");
-  } catch (e) {
-    console.log("project_info note:", e.message);
-  }
+  try { info = await mcp.callTool("project_info"); } catch {}
   const targetFriendly = "RC4-Red-Panda-AIO";
-  if (info && info.friendlyName === targetFriendly && findDocs(info).schPageUuid) {
-    console.log(`Reusing active project ${info.uuid} (${info.friendlyName})`);
-  } else {
+  if (!info || info.friendlyName !== targetFriendly || !findDocs(info).schPageUuid) {
     const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 12);
     let created;
     try {
@@ -311,8 +317,7 @@ async function openTargetProject(mcp) {
         name: "rc4-red-panda-aio",
         description: "2022 Honda Odyssey RC4 Nidec 20P + Red Panda All-in-One (Inventory-Optimized)",
       });
-    } catch (e) {
-      console.log("project_create first attempt note:", e.message);
+    } catch {
       created = await mcp.callTool("project_create", {
         friendlyName: `${targetFriendly}-${stamp}`,
         name: `rc4-red-panda-aio-${stamp}`,
@@ -322,32 +327,25 @@ async function openTargetProject(mcp) {
     info = created?.current || (await mcp.callTool("project_info"));
   }
   const { schPageUuid, pcbUuid } = findDocs(info);
-  if (!schPageUuid) throw new Error("Missing schematic page UUID in " + JSON.stringify(info));
   await mcp.callTool("open_document", { documentUuid: schPageUuid });
   await new Promise((r) => setTimeout(r, 800));
   return { info, schPageUuid, pcbUuid };
 }
 
 async function clearActiveSchematic(mcp) {
-  const existingComps = await mcp.callTool("eda_call", {
-    namespace: "sch_PrimitiveComponent",
-    method: "getAll",
-    args: [],
-  });
-  const compsArr = Array.isArray(existingComps?.result) ? existingComps.result : [];
-  for (const c of compsArr) {
-    if (c?.primitiveId) await mcp.callTool("sch_delete", { primitiveId: c.primitiveId, kind: "component" });
+  for (const [ns, kind] of [
+    ["sch_PrimitiveComponent", "component"],
+    ["sch_PrimitiveWire", "wire"],
+    ["sch_PrimitiveRectangle", "rectangle"],
+    ["sch_PrimitiveText", "text"],
+  ]) {
+    const res = await mcp.callTool("eda_call", { namespace: ns, method: "getAll", args: [] });
+    const arr = Array.isArray(res?.result) ? res.result : [];
+    for (const item of arr) {
+      if (item?.primitiveId) await mcp.callTool("sch_delete", { primitiveId: item.primitiveId, kind });
+    }
+    if (arr.length) console.log(`Cleared ${arr.length} ${kind} primitives`);
   }
-  const existingWires = await mcp.callTool("eda_call", {
-    namespace: "sch_PrimitiveWire",
-    method: "getAll",
-    args: [],
-  });
-  const wiresArr = Array.isArray(existingWires?.result) ? existingWires.result : [];
-  for (const w of wiresArr) {
-    if (w?.primitiveId) await mcp.callTool("sch_delete", { primitiveId: w.primitiveId, kind: "wire" });
-  }
-  console.log(`Cleared existing schematic primitives: ${compsArr.length} comps/flags, ${wiresArr.length} wires`);
 }
 
 function pinDirectionVector(pin) {
@@ -360,19 +358,127 @@ function pinDirectionVector(pin) {
   }
 }
 
-async function runBuildAndVerify(mcp) {
+async function verifyVerticalOrientations(mcp, placedComps) {
+  // Verify every rot=90/180 vertical passive actually puts Pin 1 above Pin 2; auto-flip +180 only if rotated opposite in Y-up!
+  const byRef = new Map(placedComps.map((c) => [c.designator, c]));
+  let flipped = 0;
+  for (const spec of PARTS_SPEC) {
+    if (spec.rot !== 90 && !(spec.rot === 180 && ["C2", "C3", "C4"].includes(spec.ref))) continue;
+    const comp = byRef.get(spec.ref);
+    if (!comp) continue;
+    const p1 = (comp.pins || []).find((p) => String(p.num) === "1");
+    const p2 = (comp.pins || []).find((p) => String(p.num) === "2");
+    if (p1 && p2 && p1.y < p2.y) {
+      const nextRot = (spec.rot + 180) % 360;
+      await mcp.callTool("sch_modify_component", { primitiveId: comp.primitiveId, props: { rotation: nextRot } });
+      flipped++;
+    }
+  }
+  if (flipped) console.log(`Normalized ${flipped} vertical passive(s) so Pin 1 is UP.`);
+}
+
+async function waitWiresSettled(mcp, maxMs = 10000) {
+  let prev = -1;
+  const t0 = Date.now();
+  while (Date.now() - t0 < maxMs) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const res = await mcp.callTool("eda_call", { namespace: "sch_PrimitiveWire", method: "getAll", args: [] });
+    const count = Array.isArray(res?.result) ? res.result.length : 0;
+    if (count > 0 && count === prev) return count;
+    prev = count;
+  }
+  return prev;
+}
+
+async function verifyAndSnapshot(mcp, { info, schPageUuid, pcbUuid, schOnly, bomCheck, uniqueLcsc, secRes, connRes, stubItems }) {
+  const wireCount = await waitWiresSettled(mcp);
+  console.log(`Schematic wires settled at ${wireCount} primitives.`);
+  const schSave = await mcp.callTool("sch_save");
+  console.log("sch_save:", JSON.stringify(schSave));
+
+  const netlist = await mcp.callTool("sch_build_netlist", { includePins: true });
+  console.log("Final sch_build_netlist summary:", JSON.stringify(netlist.summary));
+
+  const pinToNet = new Map();
+  for (const [netName, pinsArr] of Object.entries(netlist.nets || {})) {
+    for (const rp of pinsArr) {
+      if (pinToNet.has(rp) && pinToNet.get(rp) !== netName) {
+        throw new Error(`SHORTED PIN: ${rp} in both ${pinToNet.get(rp)} and ${netName}`);
+      }
+      pinToNet.set(rp, netName);
+    }
+  }
+  let verifiedBindings = 0;
+  for (const spec of PARTS_SPEC) {
+    for (const [pnum, expNet] of Object.entries(spec.pins)) {
+      const rp = `${spec.ref}.${pnum}`;
+      const actual = pinToNet.get(rp);
+      if (actual !== expNet) throw new Error(`Netlist mismatch at ${rp}: expected ${expNet}, got ${actual}`);
+      verifiedBindings++;
+    }
+  }
+  console.log(`[PASS] Verified all ${verifiedBindings} pin->net bindings (0 shorts, 0 mismatches, netLabels=${netlist.summary.netLabels}).`);
+
+  const overlapRes = await mcp.callTool("eda_call", { namespace: "sch_Document", method: "checkComponentOverlaps", args: [] });
+  console.log("checkComponentOverlaps:", JSON.stringify(overlapRes));
+  const drcRes = await mcp.callTool("sch_run_drc", { strict: false, verbose: true });
+  console.log("sch_run_drc:", JSON.stringify({ passed: drcRes.passed, errorCount: drcRes.errorCount, warnCount: drcRes.warnCount }));
+  if (!drcRes.passed) throw new Error(`Schematic DRC failed: ${JSON.stringify(drcRes)}`);
+
+  // Zoom & capture full-sheet and detail snapshots
+  await mcp.callTool("eda_call", { namespace: "dmt_EditorControl", method: "zoomToAllPrimitives", args: [] }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 500));
+  const fullSnap = await mcp.callTool("pcb_flow_snapshot", { workDir: path.join(DIR, "pcb_work"), name: "sch_readable_full" }, 60000);
+  console.log("Snapshot full:", fullSnap.file);
+
+  // Verify PCB1 intact without modifying it when --sch-only / --verify-only
+  let pcbSync = "skipped (--sch-only)";
+  if (schOnly && pcbUuid) {
+    await mcp.callTool("open_document", { documentUuid: pcbUuid });
+    await new Promise((r) => setTimeout(r, 600));
+    const pcbMetrics = await mcp.callTool("pcb_flow_metrics");
+    console.log("PCB1 intact metrics:", JSON.stringify({ segments: pcbMetrics.segments, totalMm: pcbMetrics.totalMm, vias: pcbMetrics.vias }));
+    pcbSync = { untouched: true, segments: pcbMetrics.segments, totalMm: pcbMetrics.totalMm, vias: pcbMetrics.vias };
+    await mcp.callTool("open_document", { documentUuid: schPageUuid });
+  } else if (!schOnly && pcbUuid) {
+    pcbSync = await mcp.callTool("sch_update_to_pcb");
+    console.log("sch_update_to_pcb:", JSON.stringify(pcbSync));
+  }
+
+  writeFileSync(REPORT_OUT, JSON.stringify({
+    project: { uuid: info.uuid, friendlyName: info.friendlyName, schPageUuid, pcbUuid },
+    partsCount: PARTS_SPEC.length,
+    uniqueLcscCount: uniqueLcsc.length,
+    bomCheck,
+    sectionsDrawn: secRes?.count ?? 6,
+    directConnect: connRes ?? null,
+    remainingStubs: stubItems?.length ?? null,
+    verifiedBindings,
+    netlistSummary: netlist.summary,
+    overlapRes,
+    drcRes: { passed: drcRes.passed, errorCount: drcRes.errorCount, warnCount: drcRes.warnCount },
+    schSave,
+    fullSnap: fullSnap.file,
+    pcbSync,
+  }, null, 2), "utf8");
+  console.log(`Saved report to ${REPORT_OUT}`);
+}
+
+async function runBuildAndVerify(mcp, { schOnly, verifyOnly = false }) {
   const uniqueLcsc = [...new Set(PARTS_SPEC.map((p) => p.lcsc))];
   const bomCheck = await mcp.callTool("inventory_check_bom", { lcscList: uniqueLcsc });
-  console.log(`Inventory check across ${uniqueLcsc.length} unique LCSC IDs: owned=${bomCheck.owned}, buy=${bomCheck.not_owned}`);
+  console.log(`Inventory check: owned=${bomCheck.owned}, buy=${bomCheck.not_owned}`);
 
   const { info, schPageUuid, pcbUuid } = await openTargetProject(mcp);
+  if (verifyOnly) {
+    await verifyAndSnapshot(mcp, { info, schPageUuid, pcbUuid, schOnly: true, bomCheck, uniqueLcsc });
+    return;
+  }
   await clearActiveSchematic(mcp);
 
-  // 1. Place all components
-  console.log(`Placing ${PARTS_SPEC.length} components...`);
-  const specByRef = new Map();
+  // 1. Place all 86 parts
+  console.log(`Placing ${PARTS_SPEC.length} components across 6 human-readable sections...`);
   for (const spec of PARTS_SPEC) {
-    specByRef.set(spec.ref, spec);
     const placed = await mcp.callTool("sch_place_component", {
       lcsc: spec.lcsc,
       x: spec.x,
@@ -380,7 +486,6 @@ async function runBuildAndVerify(mcp) {
       designator: spec.ref,
       rotation: spec.rot || 0,
     });
-    // Set clean human-readable value/name (READ-MERGE-WRITE preserves supplierId!)
     if (spec.label && placed?.primitiveId) {
       await mcp.callTool("sch_modify_component", {
         primitiveId: placed.primitiveId,
@@ -388,49 +493,206 @@ async function runBuildAndVerify(mcp) {
       });
     }
   }
-  console.log("All components placed & labeled.");
+  let placedComps = await mcp.callTool("sch_get_components", { withPins: true });
+  await verifyVerticalOrientations(mcp, placedComps);
+  placedComps = await mcp.callTool("sch_get_components", { withPins: true });
+  console.log(`Placed ${placedComps.length} components.`);
 
-  // 2. Read back actual pins and plan collision-free stubs
-  const placedComps = await mcp.callTool("sch_get_components", { withPins: true });
-  const compByRef = new Map();
-  for (const c of placedComps) compByRef.set(c.designator, c);
+  // 2. Draw 6 clean module section boxes & headers
+  const secRes = await mcp.callTool("sch_draw_section", {
+    clearExisting: true,
+    sections: [
+      { title: "1. DECOUPLING, 25MHz XTAL, RESET/BOOT0, SWD & LEDs", x1: -2650, y1: -800, x2: -820, y2: 760, strokeColor: "#3B6EA5" },
+      { title: "2. MCU CORE (STM32H725ZGT6 144P + SMPS)", x1: -760, y1: -800, x2: 760, y2: 760, strokeColor: "#2E7D32" },
+      { title: "3. AUTOMOTIVE POWER (+12V -> +5V -> +3V3) & VBAT", x1: 820, y1: 140, x2: 2620, y2: 760, strokeColor: "#C62828" },
+      { title: "4. USB-C 16P, ESD & CC CONFIGURATION", x1: 820, y1: -340, x2: 2040, y2: 70, strokeColor: "#6A1B9A" },
+      { title: "5. TRIPLE CAN-FD TRANSCEIVERS (CH0 / CH2 / CH1)", x1: 820, y1: -1240, x2: 2040, y2: -390, strokeColor: "#00695C" },
+      { title: "6. DG419 FAIL-SAFE RELAY, IGN/SBU & NIDEC 20P", x1: 2100, y1: -1240, x2: 3880, y2: 70, strokeColor: "#EF6C00" },
+    ],
+  });
+  console.log("Sections drawn:", JSON.stringify(secRes));
 
-  const wireOps = []; // { ref, pinNum, line: [px,py,ex,ey], net }
+  // 3. Connect intra-block rails & direct orthogonal wires via sch_connect_pins!
+  const rails = [
+    // Section 1: Decoupling +3V3 / +3V3_A / GND rails + XTAL GND + Reset/Boot0/LED rails
+    {
+      net: "+3V3", axis: "y", coord: 600,
+      pins: [...Array.from({ length: 10 }, (_, i) => `C${7 + i}.1`), "C17.1", "FB1.1"],
+      flag: { type: "Power", at: "start" },
+    },
+    { net: "+3V3_A", axis: "y", coord: 600, pins: ["FB1.2", "C18.1"], flag: { type: "Power", at: "end" } },
+    {
+      net: "GND", axis: "y", coord: 460,
+      pins: [...Array.from({ length: 10 }, (_, i) => `C${7 + i}.2`), "C17.2", "C18.2"],
+      flag: { type: "Ground", at: "start" },
+    },
+    { net: "GND", axis: "y", coord: 80, pins: ["C19.2", "C20.2"], flag: { type: "Ground", at: "end" } },
+    { net: "NRST", axis: "y", coord: 170, pins: ["R1.2", "C21.1", "SW2.1", "SW2.2"], flag: { type: "Port", direction: "BI", at: "end" } },
+    { net: "GND", axis: "y", coord: 30, pins: ["C21.2", "SW2.3", "SW2.4"], flag: { type: "Ground", at: "end" } },
+    { net: "+3V3", axis: "y", coord: -90, pins: ["SW1.1", "SW1.2"], flag: { type: "Power", at: "start" } },
+    { net: "BOOT0", axis: "y", coord: -180, pins: ["R2.1", "SW1.3", "SW1.4"], flag: { type: "Port", direction: "BI", at: "end" } },
+    { net: "+3V3", axis: "x", coord: -1760, pins: ["R3.2", "R4.2", "R5.2"], flag: { type: "Power", at: "end" } },
+
+    // Section 2: U1 SMPS VCORE + GND rails & contiguous U1 rails
+    { net: "VCORE", axis: "y", coord: 380, pins: ["C2.1", "C3.1", "C4.1", "C5.1", "L1.2"], flag: { type: "Power", at: "start" } },
+    { net: "GND", axis: "y", coord: 250, pins: ["C2.2", "C3.2", "C4.2", "C5.2"], flag: { type: "Ground", at: "start" } },
+    { net: "+3V3", axis: "x", coord: -130, pins: ["U1.7", "U1.8"], flag: { type: "Power", at: "end" } },
+    { net: "GND", axis: "x", coord: -130, pins: ["U1.21", "U1.22", "U1.23", "U1.24"], flag: { type: "Ground", at: "start" } },
+    { net: "GND", axis: "x", coord: -130, pins: ["U1.33", "U1.34"], flag: { type: "Ground", at: "end" } },
+    { net: "+3V3_A", axis: "x", coord: -140, pins: ["U1.35", "U1.36"], flag: { type: "Power", at: "start" } },
+    { net: "+3V3", axis: "x", coord: -130, pins: ["U1.70", "U1.71"], flag: { type: "Power", at: "start" } },
+    { net: "+3V3", axis: "x", coord: 130, pins: ["U1.144", "U1.143", "U1.142"], flag: { type: "Power", at: "end" } },
+    { net: "+3V3", axis: "x", coord: 130, pins: ["U1.106", "U1.105"], flag: { type: "Power", at: "end" } },
+
+    // Section 3: Power Tree backbone rails
+    { net: "+12V_RAW", axis: "y", coord: 540, pins: ["D4.1", "D5.2"], flag: { type: "Power", at: "start" } },
+    { net: "+12V_VIN", axis: "y", coord: 540, pins: ["D5.1", "C22.1", "R8.1", "U7.1"], flag: { type: "Power", at: 1320 } },
+    { net: "+5V_BUCK", axis: "y", coord: 540, pins: ["U7.3", "C24.1", "D6.2"], flag: { type: "Power", at: 1760 } },
+    { net: "+5V_SYS", axis: "y", coord: 540, pins: ["D6.1", "D7.1", "C26.1", "U8.3"], flag: { type: "Power", at: 2040 } },
+    { net: "+3V3", axis: "y", coord: 550, pins: ["C25.1"], spanExtra: [2420, 2500], flag: { type: "Power", at: "end" } },
+    { net: "GND", axis: "y", coord: 200, pins: ["D4.2", "C22.2", "R9.2", "C24.2", "C26.2", "C25.2"], flag: { type: "Ground", at: "start" } },
+
+    // Section 4: USB-C shared VBUS & GND
+    { net: "+5V_USB", axis: "x", coord: 900, pins: ["J3.A4B9", "J3.B4A9"], flag: { type: "Power", at: "end" } },
+    { net: "GND", axis: "y", coord: -290, pins: ["R10.2", "R11.2"], flag: { type: "Ground", at: "end" } },
+
+    // Section 5: Per-channel GND & +3V3 rails cleanly linking C27..C32, R14..R16, U2..U4, D8..D10
+    { net: "GND", axis: "y", coord: -670, pins: ["C27.2", "C28.2", "D8.3"], flag: { type: "Ground", at: "start" } },
+    { net: "GND", axis: "y", coord: -930, pins: ["C29.2", "C30.2", "D9.3"], flag: { type: "Ground", at: "start" } },
+    { net: "GND", axis: "y", coord: -1190, pins: ["C31.2", "C32.2", "D10.3"], flag: { type: "Ground", at: "start" } },
+
+    // Section 6: Nidec 20P direct passthrough harness buses + DG419_EN
+    { net: "DG419_EN", axis: "x", coord: 2450, pins: ["U5.6", "U6.6"], flag: { type: "Port", direction: "BI", at: "end" } },
+    { net: "PT_FCAND_H", axis: "x", coord: 3250, pins: ["J1.4", "J2.4"] },
+    { net: "CAN1_H", axis: "x", coord: 3280, pins: ["J1.7", "J2.7"], flag: { type: "Port", direction: "BI", at: "start" } },
+    { net: "PT_LDW_SW", axis: "x", coord: 3310, pins: ["J1.8", "J2.8"] },
+    { net: "+12V_RAW", axis: "x", coord: 3340, pins: ["J1.10", "J2.10"], flag: { type: "Power", at: "start" } },
+
+    { net: "PT_LDW_IND", axis: "x", coord: 3530, pins: ["J1.11", "J2.11"] },
+    { net: "GND", axis: "x", coord: 3560, pins: ["J1.14", "J2.14"], flag: { type: "Ground", at: "start" } },
+    { net: "PT_FCAND_L", axis: "x", coord: 3590, pins: ["J1.15", "J2.15"] },
+    { net: "CAN1_L", axis: "x", coord: 3620, pins: ["J1.18", "J2.18"], flag: { type: "Port", direction: "BI", at: "start" } },
+    { net: "IGN_12", axis: "x", coord: 3650, pins: ["J1.19", "J2.19"], flag: { type: "Power", at: "end" } },
+  ];
+
+  const connections = [
+    // Section 1: Crystal direct wires + LED anode series wires
+    { from: "Y1.1", to: "C19.1", net: "HSE_IN", style: "HV", stubLen: 15 },
+    { from: "Y1.3", to: "C20.1", net: "HSE_OUT", style: "HV", stubLen: 15 },
+    { from: "R3.1", to: "D1.2", net: "LED_R_A", style: "auto", stubLen: 10 },
+    { from: "R4.1", to: "D2.2", net: "LED_G_A", style: "auto", stubLen: 10 },
+    { from: "R5.1", to: "D3.2", net: "LED_B_A", style: "auto", stubLen: 10 },
+
+    // Section 2: MCU SMPS & USB cap direct wires
+    { from: "U1.15", to: "L1.1", net: "VLX_SMPS", style: "HV", stubLen: 15 },
+    { from: "U1.17", to: "L1.2", net: "VCORE", style: "HV", stubLen: 15 },
+    { from: "U1.91", to: "C1.1", net: "VDD33USB_CAP", style: "HV", stubLen: 20 },
+
+    // Section 3: AMS1117 VOUT(2) + TAB(4) -> +3V3 bus cleanly around pin 1(GND) & pin 3(VIN)
+    { from: "U8.2", to: "U8.4", net: "+3V3", style: "VHV", jogOffset: 60, stubLen: 35 },
+    { from: "U8.4", to: "C25.1", net: "+3V3", style: "HV", stubLen: 15 },
+
+    // Section 4: USB-C differential lines & CC direct to U9 + R12/R13
+    { from: "J3.A6", to: "J3.B6", net: "USB_DP_CON", style: "VHV", jogOffset: 0, stubLen: 20 },
+    { from: "J3.B6", to: "U9.1", net: "USB_DP_CON", style: "HVH", jogOffset: 0, stubLen: 25 },
+    { from: "U9.1", to: "R12.1", net: "USB_DP_CON", style: "VHV", jogOffset: 0, stubLen: 15 },
+    { from: "J3.A7", to: "J3.B7", net: "USB_DM_CON", style: "VHV", jogOffset: -15, stubLen: 35 },
+    { from: "J3.A7", to: "U9.3", net: "USB_DM_CON", style: "HVH", jogOffset: 0, stubLen: 20 },
+    { from: "U9.3", to: "R13.1", net: "USB_DM_CON", style: "VHV", jogOffset: 0, stubLen: 15 },
+    { from: "U9.4", to: "R10.1", net: "USBC_CC1", style: "HV", stubLen: 15 },
+    { from: "U9.6", to: "R11.1", net: "USBC_CC2", style: "HV", stubLen: 15 },
+
+    // Section 5: 3x CAN-FD direct transceivers -> decoupling caps, STB pullups & PESD1CAN TVS
+    { from: "C27.1", to: "U2.3", net: "+5V_SYS", style: "VH", stubLen: 15 },
+    { from: "U2.5", to: "C28.1", net: "+3V3", style: "HV", stubLen: 15 },
+    { from: "U2.8", to: "R14.2", net: "CAN1_STB", style: "HV", stubLen: 15 },
+    { from: "U2.7", to: "D8.1", net: "CAN0_H", style: "HV", stubLen: 15 },
+    { from: "U2.6", to: "D8.2", net: "CAN0_L", style: "HV", stubLen: 15 },
+
+    { from: "C29.1", to: "U3.3", net: "+5V_SYS", style: "VH", stubLen: 15 },
+    { from: "U3.5", to: "C30.1", net: "+3V3", style: "HV", stubLen: 15 },
+    { from: "U3.8", to: "R15.2", net: "CAN2_STB", style: "HV", stubLen: 15 },
+    { from: "U3.7", to: "D9.1", net: "CAN2_H", style: "HV", stubLen: 15 },
+    { from: "U3.6", to: "D9.2", net: "CAN2_L", style: "HV", stubLen: 15 },
+
+    { from: "C31.1", to: "U4.3", net: "+5V_SYS", style: "VH", stubLen: 15 },
+    { from: "U4.5", to: "C32.1", net: "+3V3", style: "HV", stubLen: 15 },
+    { from: "U4.8", to: "R16.2", net: "CAN3_STB", style: "HV", stubLen: 15 },
+    { from: "U4.7", to: "D10.1", net: "CAN1_H", style: "HV", stubLen: 15 },
+    { from: "U4.6", to: "D10.2", net: "CAN1_L", style: "HV", stubLen: 15 },
+
+    // Section 6: DG419 termination + SBU/IGN chains
+    { from: "U5.8", to: "R17.1", net: "CAN2_H_TERM", style: "HV", stubLen: 15 },
+    { from: "R17.1", to: "R18.1", net: "CAN2_H_TERM", style: "VHV", stubLen: 15 },
+    { from: "R17.2", to: "R18.2", net: "CAN2_L", style: "VHV", stubLen: 15 },
+    { from: "U6.2", to: "R18.2", net: "CAN2_L", style: "VHV", jogOffset: 10, stubLen: 60 },
+    { from: "U6.8", to: "R19.1", net: "CAN0_L_TERM", style: "HV", stubLen: 15 },
+    { from: "U5.2", to: "R19.2", net: "CAN0_H", style: "VHV", jogOffset: 0, stubLen: 90 },
+    { from: "R22.2", to: "Q2.1", net: "RELAY_SBU2", style: "HV", stubLen: 15 },
+    { from: "Q2.3", to: "R23.1", net: "DG419_EN", style: "HV", stubLen: 15 },
+    { from: "D11.2", to: "R24.1", net: "IGN_12", style: "HV", stubLen: 15 },
+    { from: "R24.2", to: "R25.1", net: "IGN_GATE", style: "auto", stubLen: 10 },
+    { from: "R25.1", to: "Q1.1", net: "IGN_GATE", style: "HV", stubLen: 15 },
+    { from: "Q1.3", to: "R26.1", net: "IGN_PULL_D", style: "HV", stubLen: 15 },
+  ];
+
+  const connRes = await mcp.callTool("sch_connect_pins", { rails, connections });
+  console.log("sch_connect_pins:", JSON.stringify(connRes));
+
+  // Wait briefly for EasyEDA's async wire RPC cache to finish indexing created wires
+  await waitWiresSettled(mcp, 6000);
+
+  // Track every pin bound by rails + connections + netlist so we never add duplicate stubs
+  const curNetlist = await mcp.callTool("sch_build_netlist", { includePins: true });
+  const alreadyBound = new Set();
+  for (const r of rails) { for (const rp of r.pins) alreadyBound.add(rp); }
+  for (const c of connections) { alreadyBound.add(c.from); alreadyBound.add(c.to); }
+  for (const arr of Object.values(curNetlist.nets || {})) {
+    for (const rp of arr) alreadyBound.add(rp);
+  }
+  console.log(`Direct wires & rails bound ${alreadyBound.size} pins (remaining to stub: ${320 - alreadyBound.size}, flags/ports so far=${curNetlist.summary.netLabels}).`);
+
+  // Read existing wires so stub planner never overlaps any direct wire or rail!
+  const existWiresRes = await mcp.callTool("eda_call", { namespace: "sch_PrimitiveWire", method: "getAll", args: [] });
   const roundCoord = (v) => Math.round(v * 100) / 100;
   const ptKey = (x, y) => `${roundCoord(x)},${roundCoord(y)}`;
-  const occupiedSegPts = new Map(); // sample points every 5 units -> label (prevents segment overlaps too!)
+  const occupiedSegPts = new Map();
   const sampleSegKeys = (x1, y1, x2, y2, skipStart = true) => {
     const keys = [];
     const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
     for (let s = skipStart ? 1 : 0; s <= steps; s++) {
-      const sx = x1 + ((x2 - x1) * s) / steps;
-      const sy = y1 + ((y2 - y1) * s) / steps;
-      keys.push(ptKey(sx, sy));
+      keys.push(ptKey(x1 + ((x2 - x1) * s) / steps, y1 + ((y2 - y1) * s) / steps));
     }
     return keys;
   };
-
-  // Register all component pin coordinates as occupied so stubs never touch another pin!
-  for (const c of placedComps) {
-    for (const p of c.pins || []) {
-      occupiedSegPts.set(ptKey(p.x, p.y), `PIN:${c.designator}.${p.num}`);
+  for (const w of existWiresRes?.result || []) {
+    const L = w.line || [];
+    for (let i = 0; i + 3 < L.length; i += 2) {
+      for (const k of sampleSegKeys(L[i], L[i + 1], L[i + 2], L[i + 3], false)) {
+        occupiedSegPts.set(k, `WIRE:${w.net || "?"}`);
+      }
     }
   }
+  for (const c of placedComps) {
+    for (const p of c.pins || []) occupiedSegPts.set(ptKey(p.x, p.y), `PIN:${c.designator}.${p.num}`);
+  }
 
+  const compByRef = new Map(placedComps.map((c) => [c.designator, c]));
+  const stubItems = [];
   for (const spec of PARTS_SPEC) {
     const comp = compByRef.get(spec.ref);
     if (!comp) throw new Error(`Placed component missing: ${spec.ref}`);
     const pinMap = new Map((comp.pins || []).map((p) => [String(p.num), p]));
     let stubToggle = 0;
     for (const [pnum, net] of Object.entries(spec.pins)) {
+      const rp = `${spec.ref}.${pnum}`;
+      if (alreadyBound.has(rp)) continue; // Already cleanly connected by direct wire or rail!
       const pin = pinMap.get(String(pnum));
-      if (!pin) {
-        throw new Error(`Pin ${spec.ref}.${pnum} not found in EasyEDA symbol (${comp.subPartName})`);
-      }
+      if (!pin) throw new Error(`Pin ${rp} missing`);
       const [dx, dy] = pinDirectionVector(pin);
-      const baseLen = ["U1", "J1", "J2", "J3"].includes(spec.ref) ? (stubToggle++ % 2 === 0 ? 35 : 95) : 25;
+      const baseLen = ["U1", "J1", "J2", "J3"].includes(spec.ref) ? (stubToggle++ % 2 === 0 ? 40 : 100) : 25;
       let chosen = null;
-      for (const tryLen of [baseLen, 15, 20, 45, 65]) {
+      for (const tryLen of [baseLen, 15, 20, 30, 50, 75, 110]) {
         const ex = roundCoord(pin.x + dx * tryLen);
         const ey = roundCoord(pin.y + dy * tryLen);
         const segKeys = sampleSegKeys(pin.x, pin.y, ex, ey, true);
@@ -439,135 +701,41 @@ async function runBuildAndVerify(mcp) {
           break;
         }
       }
-      if (!chosen) {
-        throw new Error(`Segment collision for every candidate stub on ${spec.ref}.${pnum} (${net}) at (${pin.x},${pin.y})`);
-      }
-      for (const k of chosen.segKeys) occupiedSegPts.set(k, `${spec.ref}.${pnum}:${net}`);
-      wireOps.push({ ref: spec.ref, pnum, net, px: pin.x, py: pin.y, ex: chosen.ex, ey: chosen.ey });
-    }
-  }
-  console.log(`Planned ${wireOps.length} collision-free wire stubs & net attachments.`);
-
-  // 3. Create wires + net flags / net ports
-  for (let i = 0; i < wireOps.length; i++) {
-    const op = wireOps[i];
-    await mcp.callTool("sch_create_wire", { line: [op.px, op.py, op.ex, op.ey], net: op.net });
-    if (op.net === "GND") {
-      await mcp.callTool("sch_create_net_flag", { type: "Ground", net: "GND", x: op.ex, y: op.ey });
-    } else if (POWER_RAILS.has(op.net)) {
-      await mcp.callTool("sch_create_net_flag", { type: "Power", net: op.net, x: op.ex, y: op.ey });
-    } else {
-      await mcp.callTool("sch_create_net_port", { direction: "BI", net: op.net, x: op.ex, y: op.ey });
-    }
-    if ((i + 1) % 50 === 0 || i + 1 === wireOps.length) {
-      console.log(`  Wired ${i + 1}/${wireOps.length}...`);
+      if (!chosen) throw new Error(`Collision on remaining stub ${rp} (${net}) at (${pin.x},${pin.y})`);
+      for (const k of chosen.segKeys) occupiedSegPts.set(k, `${rp}:${net}`);
+      stubItems.push({
+        px: pin.x, py: pin.y, ex: chosen.ex, ey: chosen.ey, net,
+        kind: net === "GND" ? "ground" : (POWER_RAILS.has(net) ? "power" : "port"),
+      });
     }
   }
 
-  // Save schematic
-  let schSave = null;
-  try {
-    schSave = await mcp.callTool("eda_call", { namespace: "sch_Document", method: "save", args: [] });
-  } catch (e) {
-    schSave = { error: e.message };
+  console.log(`Adding ${stubItems.length} staggered NetFlag/NetPort stubs for cross-section connections (down from 320!).`);
+  const CHUNK_SIZE = 60;
+  let batchCreated = 0;
+  for (let i = 0; i < stubItems.length; i += CHUNK_SIZE) {
+    const chunk = stubItems.slice(i, i + CHUNK_SIZE);
+    const res = await mcp.callTool("sch_wire_batch", { items: chunk });
+    batchCreated += res.created || 0;
+    if (res.errors?.length) throw new Error(`sch_wire_batch chunk errors: ${JSON.stringify(res.errors)}`);
   }
-  console.log("Schematic save:", JSON.stringify(schSave));
+  const batchRes = { created: batchCreated, chunks: Math.ceil(stubItems.length / CHUNK_SIZE) };
+  console.log("sch_wire_batch:", JSON.stringify(batchRes));
 
-  // 4. Verify reconstructed netlist
-  const netlist = await mcp.callTool("sch_build_netlist", { includePins: true });
-  console.log("sch_build_netlist summary:", JSON.stringify(netlist.summary));
-
-  const pinToNet = new Map();
-  for (const [netName, pinsArr] of Object.entries(netlist.nets || {})) {
-    for (const refPin of pinsArr) {
-      if (pinToNet.has(refPin) && pinToNet.get(refPin) !== netName) {
-        throw new Error(`SHORTED PIN: ${refPin} appears in both ${pinToNet.get(refPin)} and ${netName}`);
-      }
-      pinToNet.set(refPin, netName);
-    }
-  }
-
-  // Verify every single pin specified in PARTS_SPEC resolved to its exact expected net
-  let verifiedBindings = 0;
-  for (const spec of PARTS_SPEC) {
-    for (const [pnum, expNet] of Object.entries(spec.pins)) {
-      const rp = `${spec.ref}.${pnum}`;
-      const actual = pinToNet.get(rp);
-      if (actual !== expNet) {
-        throw new Error(`Netlist mismatch at ${rp}: expected ${expNet}, got ${actual}`);
-      }
-      verifiedBindings++;
-    }
-  }
-  console.log(`[PASS] Verified all ${verifiedBindings} pin->net bindings via sch_build_netlist (0 shorts, 0 mismatches).`);
-
-  // Check DRC & component overlaps
-  let drcRes = null;
-  try { drcRes = await mcp.callTool("sch_run_drc"); } catch (e) { drcRes = { error: e.message }; }
-  let overlapRes = null;
-  try {
-    overlapRes = await mcp.callTool("eda_call", { namespace: "sch_Document", method: "checkComponentOverlaps", args: [] });
-  } catch (e) { overlapRes = { error: e.message }; }
-  console.log("sch_run_drc:", JSON.stringify(drcRes));
-  console.log("checkComponentOverlaps:", JSON.stringify(overlapRes));
-
-  // 5. Try Transfer Schematic -> PCB & inspect pcb_net_summary
-  let pcbImport = null;
-  let pcbSummary = null;
-  let pcbSave = null;
-  if (pcbUuid) {
-    await mcp.callTool("open_document", { documentUuid: pcbUuid });
-    await new Promise((r) => setTimeout(r, 1000));
-    try {
-      pcbImport = await mcp.callTool("eda_call", { namespace: "pcb_Document", method: "importChanges", args: [] }, 30000);
-    } catch (e) {
-      pcbImport = { error: e.message };
-    }
-    await new Promise((r) => setTimeout(r, 2000));
-    try {
-      pcbSummary = await mcp.callTool("pcb_net_summary");
-    } catch (e) {
-      pcbSummary = { error: e.message };
-    }
-    try {
-      pcbSave = await mcp.callTool("pcb_flow_save");
-    } catch (e) {
-      pcbSave = { error: e.message };
-    }
-    console.log("pcb_Document.importChanges:", JSON.stringify(pcbImport));
-    console.log("pcb_net_summary:", JSON.stringify(pcbSummary)?.slice(0, 600));
-    console.log("pcb_flow_save:", JSON.stringify(pcbSave));
-  }
-
-  const report = {
-    project: { uuid: info?.uuid, friendlyName: info?.friendlyName, schPageUuid, pcbUuid },
-    partsCount: PARTS_SPEC.length,
-    uniqueLcscCount: uniqueLcsc.length,
-    bomCheck,
-    verifiedBindings,
-    netlistSummary: netlist.summary,
-    drcRes,
-    overlapRes,
-    schSave,
-    pcbImport,
-    pcbSummary,
-    pcbSave,
-  };
-  writeFileSync(REPORT_OUT, JSON.stringify(report, null, 2), "utf8");
-  console.log(`Saved full build report to ${REPORT_OUT}`);
+  // 5. Wait for async wire cache to settle, save & verify 320/320 netlist + overlap + DRC + PCB check
+  await verifyAndSnapshot(mcp, { info, schPageUuid, pcbUuid, schOnly, bomCheck, uniqueLcsc, secRes, connRes, stubItems });
 }
 
 async function main() {
-  const mode = process.argv.includes("--build") ? "build" : "help";
+  const mode = process.argv.includes("--verify-only") ? "verify" : process.argv.includes("--build") ? "build" : "help";
+  const schOnly = process.argv.includes("--sch-only") || mode === "verify";
   const mcp = createMcpClient();
   try {
     const initRes = await mcp.init();
-    console.log("Connected to MCP:", JSON.stringify(initRes?.serverInfo));
-    if (mode === "build") {
-      await runBuildAndVerify(mcp);
-    } else {
-      console.log("Usage: node push_to_lceda_mcp.mjs --build");
-    }
+    console.log("Connected:", JSON.stringify(initRes?.serverInfo));
+    if (mode === "build") await runBuildAndVerify(mcp, { schOnly });
+    else if (mode === "verify") await runBuildAndVerify(mcp, { schOnly: true, verifyOnly: true });
+    else console.log("Usage: node push_to_lceda_mcp.mjs --build [--sch-only] | --verify-only");
   } finally {
     await mcp.close();
   }
@@ -577,3 +745,4 @@ main().catch((err) => {
   console.error("FATAL:", err);
   process.exit(1);
 });
+

@@ -60,7 +60,7 @@ export function sharedEditor(entry) {
       try {
         return await call("send_cdp", { session_id: session, method, params, timeout_ms: 55000 });
       } catch (error) {
-        if (/detach|unknown session|expired/i.test(String(error))) await close();
+        if (/detach|unknown session|expired|timed out|timeout/i.test(String(error))) await close();
         throw error;
       }
     },

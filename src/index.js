@@ -520,9 +520,12 @@ server.registerTool("sch_create_net_port", { title: "Create a net port (named si
   inputSchema: { direction: z.enum(["BI", "IN", "OUT"]), net: z.string(), x: z.number(), y: z.number() } },
   async ({ direction, net, x, y }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetPort", [direction, net, x, y]))));
 
-server.registerTool("sch_delete", { title: "Delete a schematic primitive", description: "Delete by primitiveId. kind: 'component' (default) or 'wire'.",
-  inputSchema: { primitiveId: z.string(), kind: z.enum(["component", "wire"]).optional() } },
-  async ({ primitiveId, kind }) => text(unwrap(await edaCall(kind === "wire" ? "sch_PrimitiveWire" : "sch_PrimitiveComponent", "delete", [primitiveId]))));
+server.registerTool("sch_delete", { title: "Delete a schematic primitive", description: "Delete by primitiveId. kind: 'component' (default), 'wire', 'rectangle', or 'text'.",
+  inputSchema: { primitiveId: z.string(), kind: z.enum(["component", "wire", "rectangle", "text"]).optional() } },
+  async ({ primitiveId, kind }) => {
+    const ns = kind === "wire" ? "sch_PrimitiveWire" : kind === "rectangle" ? "sch_PrimitiveRectangle" : kind === "text" ? "sch_PrimitiveText" : "sch_PrimitiveComponent";
+    return text(unwrap(await edaCall(ns, "delete", [primitiveId])));
+  });
 
 server.registerTool("sch_save", {
   title: "Save the active schematic document",
@@ -591,6 +594,338 @@ server.registerTool("sch_wire_batch", {
       } catch (e) { errors.push({ idx: i, net: it.net, error: e?.message || String(e) }); }
     }
     return { __ok: true, result: { created: items.length - errors.length, errors } };
+  }`;
+  return text(unwrap(await cdpEval(src, "sch")));
+});
+
+server.registerTool("sch_connect_pins", {
+  title: "Connect schematic pins with collision-checked orthogonal direct wires and shared rails",
+  description: "Route direct orthogonal point-to-point wires between Ref.Pin pairs and/or build shared X/Y power/ground rails with optional single flag/port, checking 5-unit segment occupancy so distinct nets never overlap or short.",
+  inputSchema: {
+    connections: z.array(z.object({
+      from: z.string().describe("Source pin as Ref.Pin e.g. 'D5.1'"),
+      to: z.string().describe("Target pin as Ref.Pin e.g. 'U7.1'"),
+      net: z.string().describe("Net name"),
+      style: z.enum(["auto", "HV", "VH", "HVH", "VHV"]).optional(),
+      jogOffset: z.number().optional(),
+      stubLen: z.number().optional(),
+    })).optional(),
+    rails: z.array(z.object({
+      net: z.string(),
+      axis: z.enum(["x", "y"]).describe("'y' for horizontal rail at y=coord, 'x' for vertical rail at x=coord"),
+      coord: z.number().describe("Fixed X (if axis='x') or Y (if axis='y') rail coordinate"),
+      pins: z.array(z.string()).describe("List of Ref.Pin attached to this rail"),
+      spanExtra: z.array(z.number()).optional().describe("Optional extra coordinate(s) along the rail axis to extend backbone to"),
+      flag: z.object({
+        type: z.enum(["Ground", "Power", "Port"]),
+        direction: z.enum(["BI", "IN", "OUT"]).optional(),
+        at: z.union([z.enum(["start", "end"]), z.number()]).optional(),
+      }).optional(),
+    })).optional(),
+    clearExistingWires: z.boolean().optional(),
+  },
+}, async ({ connections = [], rails = [], clearExistingWires = false }) => {
+  const src = `async () => {
+    const r = window._EXTAPI_ROOT_;
+    if (!r) return { __error: "no _EXTAPI_ROOT_" };
+    const clearWires = ${JSON.stringify(clearExistingWires)};
+    if (clearWires) {
+      const oldW = (await r.sch_PrimitiveWire.getAll().catch(() => [])) || [];
+      for (const w of oldW) { if (w?.primitiveId) await r.sch_PrimitiveWire.delete(w.primitiveId).catch(() => {}); }
+    }
+    const comps = (await r.sch_PrimitiveComponent.getAll()) || [];
+    const existingWires = (await r.sch_PrimitiveWire.getAll().catch(() => [])) || [];
+    const pinMap = new Map();
+    const round = (v) => Math.round(v * 100) / 100;
+    const ptKey = (x, y) => round(x) + "," + round(y);
+    const vertexNets = new Map();
+    const interiorPts = new Map();
+    const addVertex = (k, tag) => {
+      if (!vertexNets.has(k)) vertexNets.set(k, new Set());
+      vertexNets.get(k).add(tag);
+    };
+
+    for (const c of comps) {
+      if (c.componentType === "part") {
+        const pins = (await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId)) || [];
+        for (const p of pins) {
+          const pnum = String(p.pinNumber ?? p.number);
+          const rp = c.designator + "." + pnum;
+          const pObj = { ref: c.designator, pin: pnum, x: round(p.x), y: round(p.y), rot: Number(p.rotation ?? p.rot ?? 0) };
+          pinMap.set(rp, pObj);
+          addVertex(ptKey(pObj.x, pObj.y), "PIN:" + rp);
+        }
+      } else if (c.net) {
+        addVertex(ptKey(c.x, c.y), c.net);
+      }
+    }
+
+    const dirVec = (rot) => rot === 0 ? [1, 0] : rot === 90 ? [0, 1] : rot === 180 ? [-1, 0] : [0, -1];
+    const registerSeg = (x1, y1, x2, y2, net) => {
+      addVertex(ptKey(x1, y1), net);
+      addVertex(ptKey(x2, y2), net);
+      const ax = Math.abs(x2 - x1) >= Math.abs(y2 - y1) ? "H" : "V";
+      const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
+      for (let s = 1; s < steps; s++) {
+        const sx = round(x1 + ((x2 - x1) * s) / steps);
+        const sy = round(y1 + ((y2 - y1) * s) / steps);
+        const k = ptKey(sx, sy);
+        if (!interiorPts.has(k)) interiorPts.set(k, new Map());
+        interiorPts.get(k).set(net, (interiorPts.get(k).get(net) || "") + ax);
+      }
+    };
+
+    for (const w of existingWires) {
+      const L = w.line || [];
+      const wnet = w.net || "__existing__";
+      for (let i = 0; i + 3 < L.length; i += 2) registerSeg(L[i], L[i + 1], L[i + 2], L[i + 3], wnet);
+    }
+
+    const pinOwner = new Map();
+    for (const rail of ${JSON.stringify(rails)}) {
+      for (const rp of rail.pins) pinOwner.set(rp, rail.net);
+    }
+    for (const conn of ${JSON.stringify(connections)}) {
+      pinOwner.set(conn.from, conn.net);
+      pinOwner.set(conn.to, conn.net);
+    }
+
+    const canPlacePoly = (pts, net, allowPerpCross) => {
+      const tol = 4;
+      const pointOnSeg = (px, py, x1, y1, x2, y2) =>
+        px >= Math.min(x1, x2) - tol && px <= Math.max(x1, x2) + tol &&
+        py >= Math.min(y1, y2) - tol && py <= Math.max(y1, y2) + tol &&
+        (Math.abs(x1 - x2) <= tol || Math.abs(y1 - y2) <= tol);
+
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const [x1, y1] = pts[i], [x2, y2] = pts[i + 1];
+        if (Math.hypot(x2 - x1, y2 - y1) < 1e-6) continue;
+        for (const [rp, pObj] of pinMap.entries()) {
+          if (!pointOnSeg(pObj.x, pObj.y, x1, y1, x2, y2)) continue;
+          const isStartPin = Math.abs(pObj.x - pts[0][0]) < 0.1 && Math.abs(pObj.y - pts[0][1]) < 0.1;
+          const isEndPin = Math.abs(pObj.x - pts[pts.length - 1][0]) < 0.1 && Math.abs(pObj.y - pts[pts.length - 1][1]) < 0.1;
+          const owner = pinOwner.get(rp);
+          if (owner !== net || (!isStartPin && !isEndPin)) return false;
+        }
+        const ax = Math.abs(x2 - x1) >= Math.abs(y2 - y1) ? "H" : "V";
+        const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
+        for (let s = 0; s <= steps; s++) {
+          const sx = round(x1 + ((x2 - x1) * s) / steps);
+          const sy = round(y1 + ((y2 - y1) * s) / steps);
+          const k = ptKey(sx, sy);
+          const isVertex = (s === 0 || s === steps);
+          const vset = vertexNets.get(k);
+          if (vset) {
+            for (const tag of vset) {
+              if (tag.startsWith("PIN:")) {
+                const owner = pinOwner.get(tag.slice(4));
+                if (owner !== net || !isVertex) return false;
+              } else if (tag !== net) {
+                return false;
+              }
+            }
+          }
+          const imap = interiorPts.get(k);
+          if (imap) {
+            for (const [onet, oax] of imap.entries()) {
+              if (onet === net) continue;
+              if (isVertex) return false;
+              if (!allowPerpCross || oax.includes(ax)) return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
+
+    const simplifyPoly = (pts) => {
+      const clean = [];
+      for (const p of pts) {
+        const rp = [round(p[0]), round(p[1])];
+        if (clean.length && clean[clean.length - 1][0] === rp[0] && clean[clean.length - 1][1] === rp[1]) continue;
+        clean.push(rp);
+        while (clean.length >= 3) {
+          const a = clean[clean.length - 3], b = clean[clean.length - 2], c = clean[clean.length - 1];
+          if ((a[0] === b[0] && b[0] === c[0]) || (a[1] === b[1] && b[1] === c[1])) {
+            clean.splice(clean.length - 2, 1);
+          } else break;
+        }
+      }
+      return clean;
+    };
+
+    const emitPoly = async (pts, net) => {
+      const clean = simplifyPoly(pts);
+      let count = 0;
+      for (let i = 0; i + 1 < clean.length; i++) {
+        const [x1, y1] = clean[i], [x2, y2] = clean[i + 1];
+        if (Math.hypot(x2 - x1, y2 - y1) < 1e-6) continue;
+        await r.sch_PrimitiveWire.create([x1, y1, x2, y2], net);
+        registerSeg(x1, y1, x2, y2, net);
+        count++;
+      }
+      return count;
+    };
+
+    let createdWires = 0, createdFlags = 0, createdPorts = 0;
+    const errors = [];
+
+    for (const rail of ${JSON.stringify(rails)}) {
+      const coordsOnAxis = [...(rail.spanExtra || [])];
+      const railSegs = [];
+      for (const rp of rail.pins) {
+        const p = pinMap.get(rp);
+        if (!p) { errors.push({ kind: "rail", net: rail.net, pin: rp, error: "Pin not found" }); continue; }
+        const tx = rail.axis === "y" ? p.x : rail.coord;
+        const ty = rail.axis === "y" ? rail.coord : p.y;
+        coordsOnAxis.push(rail.axis === "y" ? p.x : p.y);
+        if (Math.hypot(tx - p.x, ty - p.y) >= 1e-6) {
+          railSegs.push([[p.x, p.y], [tx, ty]]);
+        }
+      }
+      if (coordsOnAxis.length > 0) {
+        const sortedPts = [...new Set(coordsOnAxis.map(round))].sort((a, b) => a - b);
+        const minC = sortedPts[0], maxC = sortedPts[sortedPts.length - 1];
+        for (let k = 0; k + 1 < sortedPts.length; k++) {
+          if (sortedPts[k + 1] - sortedPts[k] < 1e-6) continue;
+          const b0 = rail.axis === "y" ? [sortedPts[k], rail.coord] : [rail.coord, sortedPts[k]];
+          const b1 = rail.axis === "y" ? [sortedPts[k + 1], rail.coord] : [rail.coord, sortedPts[k + 1]];
+          railSegs.push([b0, b1]);
+        }
+        for (const poly of railSegs) {
+          if (!canPlacePoly(poly, rail.net, true)) {
+            errors.push({ kind: "rail", net: rail.net, poly, error: "Rail segment collides with existing net/pin" });
+            continue;
+          }
+          createdWires += await emitPoly(poly, rail.net);
+        }
+        if (rail.flag) {
+          const atVal = rail.flag.at === "start" ? minC : (typeof rail.flag.at === "number" ? rail.flag.at : maxC);
+          const fx = rail.axis === "y" ? atVal : rail.coord;
+          const fy = rail.axis === "y" ? rail.coord : atVal;
+          if (rail.flag.type === "Port") {
+            await r.sch_PrimitiveComponent.createNetPort(rail.flag.direction || "BI", rail.net, fx, fy);
+            createdPorts++;
+          } else {
+            await r.sch_PrimitiveComponent.createNetFlag(rail.flag.type, rail.net, fx, fy);
+            createdFlags++;
+          }
+          addVertex(ptKey(fx, fy), rail.net);
+        }
+      }
+    }
+
+    for (const conn of ${JSON.stringify(connections)}) {
+      const p1 = pinMap.get(conn.from), p2 = pinMap.get(conn.to);
+      if (!p1 || !p2) {
+        errors.push({ kind: "conn", from: conn.from, to: conn.to, net: conn.net, error: "Missing pin: " + (!p1 ? conn.from : conn.to) });
+        continue;
+      }
+      const [d1x, d1y] = dirVec(p1.rot);
+      const [d2x, d2y] = dirVec(p2.rot);
+      const stub = conn.stubLen ?? 15;
+      const a1 = [p1.x, p1.y], a2 = [round(p1.x + d1x * stub), round(p1.y + d1y * stub)];
+      const b1 = [p2.x, p2.y], b2 = [round(p2.x + d2x * stub), round(p2.y + d2y * stub)];
+      const style = conn.style || "auto";
+      const candidates = [];
+      if (p1.x === p2.x || p1.y === p2.y) candidates.push([a1, b1]);
+      const jList = conn.jogOffset !== undefined ? [conn.jogOffset] : [0, 20, -20, 40, -40, 60, -60, 80, -80];
+      const addHV = (s, e) => candidates.push([s, [e[0], s[1]], e]);
+      const addVH = (s, e) => candidates.push([s, [s[0], e[1]], e]);
+      if (style === "auto" || style === "HV") addHV(a1, b1);
+      if (style === "auto" || style === "VH") addVH(a1, b1);
+      for (const j of jList) {
+        const mx = Math.round((a2[0] + b2[0]) / 2 / 5) * 5 + j;
+        const my = Math.round((a2[1] + b2[1]) / 2 / 5) * 5 + j;
+        if (style === "auto" || style === "HVH") candidates.push([a1, a2, [mx, a2[1]], [mx, b2[1]], b2, b1]);
+        if (style === "auto" || style === "VHV") candidates.push([a1, a2, [a2[0], my], [b2[0], my], b2, b1]);
+      }
+      let chosen = null;
+      for (const allowCross of [false, true]) {
+        for (const cand of candidates) {
+          const simp = simplifyPoly(cand);
+          if (canPlacePoly(simp, conn.net, allowCross)) { chosen = simp; break; }
+        }
+        if (chosen) break;
+      }
+      if (!chosen) {
+        errors.push({ kind: "conn", from: conn.from, to: conn.to, net: conn.net, error: "No collision-free orthogonal path" });
+        continue;
+      }
+      createdWires += await emitPoly(chosen, conn.net);
+    }
+
+    if (errors.length) {
+      return { __error: "sch_connect_pins failed with " + errors.length + " errors: " + JSON.stringify(errors.slice(0, 8)) };
+    }
+    return {
+      __ok: true,
+      result: {
+        createdWires,
+        createdFlags,
+        createdPorts,
+        railCount: ${JSON.stringify(rails.length)},
+        connectionCount: ${JSON.stringify(connections.length)},
+      }
+    };
+  }`;
+  return text(unwrap(await cdpEval(src, "sch")));
+});
+
+server.registerTool("sch_draw_section", {
+  title: "Draw schematic section boxes and titles",
+  description: "Draw framed module boxes and title labels on the active schematic using sch_PrimitiveRectangle and sch_PrimitiveText. Coordinates use EasyEDA schematic Y-up space (x1 < x2, y1 < y2).",
+  inputSchema: {
+    sections: z.array(z.object({
+      title: z.string(),
+      x1: z.number(),
+      y1: z.number(),
+      x2: z.number(),
+      y2: z.number(),
+      strokeColor: z.string().optional(),
+      fillColor: z.string().optional(),
+      strokeWidth: z.number().optional(),
+      strokeStyle: z.number().optional().describe("0=solid, 1=dashed (default 1)"),
+      cornerRadius: z.number().optional(),
+      fontSize: z.number().optional(),
+      titleColor: z.string().optional(),
+    })),
+    clearExisting: z.boolean().optional().describe("Delete existing sch_PrimitiveRectangle and sch_PrimitiveText primitives first"),
+  },
+}, async ({ sections, clearExisting = false }) => {
+  const src = `async () => {
+    const r = window._EXTAPI_ROOT_;
+    if (!r) return { __error: "no _EXTAPI_ROOT_" };
+    if (${JSON.stringify(clearExisting)}) {
+      for (const rect of ((await r.sch_PrimitiveRectangle.getAll().catch(() => [])) || [])) {
+        if (rect?.primitiveId) await r.sch_PrimitiveRectangle.delete(rect.primitiveId).catch(() => {});
+      }
+      for (const txt of ((await r.sch_PrimitiveText.getAll().catch(() => [])) || [])) {
+        if (txt?.primitiveId) await r.sch_PrimitiveText.delete(txt.primitiveId).catch(() => {});
+      }
+    }
+    const created = [];
+    for (const s of ${JSON.stringify(sections)}) {
+      const minX = Math.min(s.x1, s.x2), maxX = Math.max(s.x1, s.x2);
+      const minY = Math.min(s.y1, s.y2), maxY = Math.max(s.y1, s.y2);
+      const w = maxX - minX, h = maxY - minY;
+      const strokeColor = s.strokeColor || "#4A78A8";
+      const fillColor = s.fillColor ?? "none";
+      const strokeWidth = s.strokeWidth ?? 1;
+      const strokeStyle = s.strokeStyle ?? 1;
+      const rx = s.cornerRadius ?? 8;
+      let rectRes = null;
+      try {
+        rectRes = await r.sch_PrimitiveRectangle.create(minX, maxY, w, h, rx, 0, strokeColor, fillColor, strokeWidth, strokeStyle);
+      } catch (e) {
+        rectRes = await r.sch_PrimitiveRectangle.create(minX, maxY, w, h, rx, 0, strokeColor, null, strokeWidth, strokeStyle);
+      }
+      const fontSize = s.fontSize ?? 26;
+      const titleColor = s.titleColor || strokeColor;
+      const txtRes = await r.sch_PrimitiveText.create(minX + 18, maxY - 30, s.title, 0, titleColor, null, fontSize, true, false, false, 0);
+      created.push({ title: s.title, rectId: rectRes?.primitiveId || null, textId: txtRes?.primitiveId || null });
+    }
+    return { __ok: true, result: { count: created.length, created } };
   }`;
   return text(unwrap(await cdpEval(src, "sch")));
 });
@@ -1035,13 +1370,15 @@ flowTool("pcb_flow_native_autoroute", "Autoroute using EasyEDA Pro built-in engi
 const transport = new StdioServerTransport();
 if (sharedTab) {
   let closed = false;
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    void sharedTab.close().catch(() => {});
+  const cleanup = async (exitAfter = false) => {
+    if (!closed) {
+      closed = true;
+      await sharedTab.close().catch(() => {});
+    }
+    if (exitAfter) process.exit(0);
   };
-  process.stdin.once("end", cleanup);
-  process.once("SIGINT", () => { cleanup(); setTimeout(() => process.exit(0), 250).unref(); });
-  process.once("SIGTERM", () => { cleanup(); setTimeout(() => process.exit(0), 250).unref(); });
+  process.stdin.once("end", () => { void cleanup(true); });
+  process.once("SIGINT", () => { void cleanup(true); });
+  process.once("SIGTERM", () => { void cleanup(true); });
 }
 await server.connect(transport);
