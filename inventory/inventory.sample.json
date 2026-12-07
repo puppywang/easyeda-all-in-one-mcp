@@ -1,0 +1,227 @@
+{
+  "C19170931": {
+    "lcsc": "C19170931",
+    "model": "USBLC6-4SC6Y-ES",
+    "category": "静电和浪涌保护(TVS/ESD)",
+    "brand": "BORN",
+    "package": "SOT-23-6L",
+    "desc": "4路单向+带VBUS防护ESD静电防护器件 20kV 0.6pF",
+    "unit": "个",
+    "total_qty": 40,
+    "order_count": 1,
+    "last_price": 0.25,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 40, "price": 0.25 }
+    ]
+  },
+  "C22104": {
+    "lcsc": "C22104",
+    "model": "RS-03K331JT",
+    "category": "贴片电阻",
+    "brand": "PROTROND",
+    "package": "0603",
+    "desc": "330Ω ±5% 100mW 厚膜电阻",
+    "unit": "个",
+    "total_qty": 100,
+    "order_count": 1,
+    "last_price": 0.005,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 100, "price": 0.005 }
+    ]
+  },
+  "C22356629": {
+    "lcsc": "C22356629",
+    "model": "RCA0322RJLF",
+    "category": "贴片电阻",
+    "brand": "RALEC",
+    "package": "0603",
+    "desc": "22Ω ±5% 100mW 编带",
+    "unit": "个",
+    "total_qty": 100,
+    "order_count": 1,
+    "last_price": 0.006,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 100, "price": 0.006 }
+    ]
+  },
+  "C25900": {
+    "lcsc": "C25900",
+    "model": "0402WGF4701TCE",
+    "category": "贴片电阻",
+    "brand": "UNI-ROYAL",
+    "package": "0402",
+    "desc": "4.7kΩ ±1% 62.5mW 厚膜电阻",
+    "unit": "个",
+    "total_qty": 100,
+    "order_count": 1,
+    "last_price": 0.004,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 100, "price": 0.004 }
+    ]
+  },
+  "C2765186": {
+    "lcsc": "C2765186",
+    "model": "TYPE-C 16PIN 2MD(073)",
+    "category": "USB连接器",
+    "brand": "SHOUDU",
+    "package": "SMD",
+    "desc": "Type-C 母座 16PIN 卧贴",
+    "unit": "个",
+    "total_qty": 20,
+    "order_count": 1,
+    "last_price": 0.45,
+    "boxes": [
+      { "order": "SO00000002", "date": "2026-02-20 14:30:00", "status": "already_send", "qty": 20, "price": 0.45 }
+    ]
+  },
+  "C2907113": {
+    "lcsc": "C2907113",
+    "model": "FRC0603J102 TS",
+    "category": "贴片电阻",
+    "brand": "FOJAN",
+    "package": "0603",
+    "desc": "1kΩ ±5% 100mW 厚膜电阻",
+    "unit": "个",
+    "total_qty": 100,
+    "order_count": 1,
+    "last_price": 0.005,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 100, "price": 0.005 }
+    ]
+  },
+  "C351784": {
+    "lcsc": "C351784",
+    "model": "AMS1117-3.3",
+    "category": "低压差线性稳压(LDO)",
+    "brand": "PUOLOP",
+    "package": "SOT223",
+    "desc": "AMS1117-3.3 0.8A 线性稳压器",
+    "unit": "个",
+    "total_qty": 10,
+    "order_count": 1,
+    "last_price": 0.22,
+    "boxes": [
+      { "order": "SO00000002", "date": "2026-02-20 14:30:00", "status": "already_send", "qty": 10, "price": 0.22 }
+    ]
+  },
+  "C41361052": {
+    "lcsc": "C41361052",
+    "model": "K7805M-1000R3",
+    "category": "DC-DC电源模块",
+    "brand": "MORNSUN",
+    "package": "SIP,11.6x7.6mm",
+    "desc": "DC-DC非隔离降压模块 5V 1A 宽压输入",
+    "unit": "个",
+    "total_qty": 2,
+    "order_count": 1,
+    "last_price": 4.8,
+    "boxes": [
+      { "order": "SO00000002", "date": "2026-02-20 14:30:00", "status": "already_send", "qty": 2, "price": 4.8 }
+    ]
+  },
+  "C42396628": {
+    "lcsc": "C42396628",
+    "model": "RK73H1ET1200F-CN",
+    "category": "贴片电阻",
+    "brand": "KOA",
+    "package": "0402",
+    "desc": "120Ω ±1% 贴片电阻",
+    "unit": "个",
+    "total_qty": 100,
+    "order_count": 1,
+    "last_price": 0.01,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 100, "price": 0.01 }
+    ]
+  },
+  "C5128508": {
+    "lcsc": "C5128508",
+    "model": "X322542501210A",
+    "category": "无源晶振",
+    "brand": "YXC",
+    "package": "SMD3225-4P",
+    "desc": "25MHz ±10ppm 12pF 无源晶振",
+    "unit": "个",
+    "total_qty": 5,
+    "order_count": 1,
+    "last_price": 0.42,
+    "boxes": [
+      { "order": "SO00000002", "date": "2026-02-20 14:30:00", "status": "already_send", "qty": 5, "price": 0.42 }
+    ]
+  },
+  "C5200096": {
+    "lcsc": "C5200096",
+    "model": "SS54",
+    "category": "肖特基二极管",
+    "brand": "HXY",
+    "package": "SMB",
+    "desc": "肖特基二极管 5A 40V",
+    "unit": "个",
+    "total_qty": 20,
+    "order_count": 1,
+    "last_price": 0.14,
+    "boxes": [
+      { "order": "SO00000002", "date": "2026-02-20 14:30:00", "status": "already_send", "qty": 20, "price": 0.14 }
+    ]
+  },
+  "C52676007": {
+    "lcsc": "C52676007",
+    "model": "CT-1608UWC-P4",
+    "category": "发光二极管/LED",
+    "brand": "CT",
+    "package": "0603",
+    "desc": "白光 0603 贴片发光二极管 LED",
+    "unit": "个",
+    "total_qty": 100,
+    "order_count": 1,
+    "last_price": 0.03,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 100, "price": 0.03 }
+    ]
+  },
+  "C5296722": {
+    "lcsc": "C5296722",
+    "model": "AO3401",
+    "category": "场效应管(MOSFET)",
+    "brand": "HXY",
+    "package": "SOT-23",
+    "desc": "P沟道 -30V -4.2A MOSFET",
+    "unit": "个",
+    "total_qty": 20,
+    "order_count": 1,
+    "last_price": 0.08,
+    "boxes": [
+      { "order": "SO00000002", "date": "2026-02-20 14:30:00", "status": "already_send", "qty": 20, "price": 0.08 }
+    ]
+  },
+  "C5296723": {
+    "lcsc": "C5296723",
+    "model": "AO3400",
+    "category": "场效应管(MOSFET)",
+    "brand": "HXY",
+    "package": "SOT-23",
+    "desc": "N沟道 30V 5.8A MOSFET",
+    "unit": "个",
+    "total_qty": 20,
+    "order_count": 1,
+    "last_price": 0.07,
+    "boxes": [
+      { "order": "SO00000002", "date": "2026-02-20 14:30:00", "status": "already_send", "qty": 20, "price": 0.07 }
+    ]
+  },
+  "C6119867": {
+    "lcsc": "C6119867",
+    "model": "CGA0603X7R104K500JT",
+    "category": "贴片电容(MLCC)",
+    "brand": "FH",
+    "package": "0603",
+    "desc": "100nF ±10% 50V 0603 MLCC电容",
+    "unit": "个",
+    "total_qty": 200,
+    "order_count": 1,
+    "last_price": 0.015,
+    "boxes": [
+      { "order": "SO00000001", "date": "2026-01-15 10:00:00", "status": "already_send", "qty": 200, "price": 0.015 }
+    ]
+  }
+}
