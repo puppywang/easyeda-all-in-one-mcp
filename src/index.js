@@ -1852,6 +1852,44 @@ server.registerTool("pcb_export_fab", {
   return text({ outDir, files: written, errors });
 });
 
+server.registerTool("pcb_order_jlc", {
+  title: "Generate one-click JLCPCB / LCSC order transfer links (free PCB / SMT / BOM)",
+  description: "Generate direct EasyEDA Pro -> JLCPCB PCB order URL (supports monthly JLCPCB free PCB prototyping coupons), JLCPCB SMT BOM URL, and LCSC component BOM URL via pcb_ManufactureData. Optionally trigger EasyEDA Pro's native placePcbOrder() checkout dialog.",
+  inputSchema: {
+    openPcbOrder: z.boolean().optional().describe("Also open JLCPCB PCB order page in EasyEDA Pro via placePcbOrder() (default false)."),
+  },
+}, async ({ openPcbOrder = false } = {}) => {
+  const src = `async () => {
+    const m = window._EXTAPI_ROOT_?.pcb_ManufactureData;
+    if (!m) return { __error: "pcb_ManufactureData unavailable" };
+    const out = { pcbOrderUrl: null, smtOrderUrl: null, lcscBomOrderUrl: null, openedPcbOrder: false, errors: [] };
+    const grab = async (key, fnName) => {
+      try {
+        if (typeof m[fnName] === "function") out[key] = await m[fnName]();
+      } catch (e) {
+        out.errors.push(fnName + ": " + (e?.message || String(e)));
+      }
+    };
+    await grab("pcbOrderUrl", "getPcbOrderUrl");
+    await grab("smtOrderUrl", "getSmtComponentsOrderUrl");
+    await grab("lcscBomOrderUrl", "getComponentsOrderUrl");
+    if (${JSON.stringify(Boolean(openPcbOrder))}) {
+      try {
+        if (typeof m.placePcbOrder === "function") {
+          await m.placePcbOrder();
+          out.openedPcbOrder = true;
+        }
+      } catch (e) {
+        out.errors.push("placePcbOrder: " + (e?.message || String(e)));
+      }
+    }
+    return { __ok: true, result: out };
+  }`;
+  const res = unwrap(await cdpEval(src, "pcb"));
+  if (res?.__error || res?.error) return text({ error: res.__error || res.error });
+  return text(res);
+});
+
 const transport = new StdioServerTransport();
 if (sharedTab) {
   let closed = false;

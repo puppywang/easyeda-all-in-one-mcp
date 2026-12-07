@@ -80,6 +80,7 @@ try {
     "sch_run_drc", "sch_save", "lib_inspect_pinout",
     "inventory_check", "inventory_search", "inventory_check_bom", "inventory_sync",
     "pcb_flow_read_board", "pcb_flow_place_optimize", "pcb_flow_autoroute", "pcb_flow_pours",
+    "pcb_export_fab", "pcb_order_jlc",
   ]) {
     assert.ok(names.has(required), `Missing required tool: ${required}`);
   }

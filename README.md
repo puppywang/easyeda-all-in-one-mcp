@@ -2,7 +2,7 @@
 
 > **`#嘉立创EDA AI生态热身赛`** · 工具生态赛道（MCP / CLI / SDK / 工作流）
 
-面向 **嘉立创 EDA 专业版（EasyEDA Pro V3.2 – V4.1+）** 的开源多合一 Model Context Protocol（MCP）服务，将 **个人立创商城现货库存检索 → 器件符号解包极性校验 → 批量原理图绘制与零短路审计 → 无头一键转 PCB → 4 层叠层/板框/网络类/差分对参数化 → 引擎驱动 Layout（`pcb-flow` SA 布局 + Freerouting 自动布线 + 多内电层铺铜 + 过孔 + 丝印避让 + DRC 出图）** 打通为可编程闭环。
+面向 **嘉立创 EDA 专业版（EasyEDA Pro V3.2 – V4.1+）** 的开源多合一 Model Context Protocol（MCP）服务，将 **个人立创商城现货库存检索 → 器件符号解包极性校验 → 批量原理图绘制与零短路审计 → 无头一键转 PCB → 4 层叠层/板框/网络类/差分对参数化 → 引擎驱动 Layout（`pcb-flow` SA 布局 + Freerouting 自动布线 + 多内电层铺铜 + 过孔 + 丝印避让 + DRC 出图）→ 生产文件导出 → 一键直通嘉立创下单** 打通为可编程闭环。
 
 ---
 
@@ -11,7 +11,7 @@
 ```text
 ┌──────────────────────┐   stdio JSON-RPC   ┌─────────────────────────────────────┐
 │ Claude Code / Codex  │ ◄────────────────► │      easyeda-all-in-one-mcp         │
-│ Antigravity / Client │     (46 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
+│ Antigravity / Client │     (51 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
 └──────────────────────┘                    │  ├─ inventory/   (立创订单 & 现货库) │
                                             │  └─ pcb-flow/    (SA布局 + 布线引擎) │
                                             └─────────┬─────────────────┬─────────┘
@@ -32,6 +32,7 @@
    - `sch_build_netlist` & 结构化 `sch_run_drc`：绕过原生返回空的接口，直接由图元重建网表，并返回带 `rule / type / samples` 的 DRC 摘要；
    - `sch_update_to_pcb`：自动触发 `importChanges` 并点击「确认导入信息 → 应用修改」模态弹窗，完成无头转 PCB 与保存。
 4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 倒角板框、网络类、差分对及 V4.1 差分对长度容差激活（`overwriteCurrentRuleConfiguration`）；`pcb-flow` 包含 `apply_place.js` 按位号优先对齐防同封装互换、`dsn_prep.py` 无网络 NPTH/槽孔焊盘安全外扩、`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py`/丝印避让，以及内置的 Freerouting 2.6 自动布线（首次使用自动下载并校验，DSN 中声明电源/地平面），支持 4 层内电层铺铜、缝合过孔、严格 DRC 与截图导出。
+5. **出图即下单（嘉立创免费打板）**：`pcb_export_fab` 一键导出 Gerber / BOM / 贴片坐标（CPL）/ 分块交互式 iBOM；`pcb_order_jlc` 再调用 EasyEDA Pro 原生 `pcb_ManufactureData` 生成三条直通链接——**嘉立创 PCB 下单**（自动带上当前板的生产数据，可使用嘉立创每月免费打样券，以嘉立创活动规则为准）、**嘉立创 SMT 贴片**（BOM + 坐标导入）、**立创商城 BOM 配单**。传 `openPcbOrder: true` 时直接在编辑器里弹出原生下单页；提交订单与付款仍由用户本人在嘉立创页面确认。典型顺序：`pcb_flow_drc`（0 错误）→ `pcb_flow_save` → `pcb_export_fab` → `pcb_order_jlc`。
 
 ---
 
@@ -75,7 +76,7 @@ npm install
 
 ---
 
-## 3. MCP 工具一览（46 Tools）
+## 3. MCP 工具一览（51 Tools）
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
@@ -83,7 +84,7 @@ npm install
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_connect_pins`, `sch_draw_section`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参、分区框架绘制、共享母线与正交直连、全线段防碰撞批量连线、图元重构网表、结构化 DRC、无头转 PCB |
 | **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
-| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_apply_moves`, `pcb_export_fab` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL 一键导出 |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_apply_moves`, `pcb_export_fab`, `pcb_order_jlc` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL/iBOM 分块导出、**一键直通嘉立创打板/SMT/立创商城配单** |
 
 ---
 
@@ -97,7 +98,7 @@ npm run test:case1
 ```
 
 - **预期输出**：
-  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 46 个工具在线；
+  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 51 个工具在线（含 `pcb_export_fab` / `pcb_order_jlc`）；
   - `inventory_search("0603 22R")` 命中 `C22356629`、`inventory_search("0402 4.7k")` 命中 `C25900`、`inventory_search("0603 0.1uF")` 命中 `C6119867`；
   - `inventory_check_bom` 正确标注 3 件拥有 / 1 件缺货，以 `CASE 1 ALL PASSED.`（exit `0`）退出。
 
