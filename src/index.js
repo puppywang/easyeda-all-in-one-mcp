@@ -1778,31 +1778,73 @@ server.registerTool("pcb_export_fab", {
     jobs.push({ kind: "step", filename: `${safePrefix}.step`, expr: `m.get3DFile(${JSON.stringify(safePrefix)}, "step")` });
   }
   mkdirSync(outDir, { recursive: true });
+  const FAB_CHUNK_BYTES = 256 * 1024;
+  const encodeSliceJs = `(bytes, start, end) => {
+    const sub = bytes.subarray(start, end);
+    let bin = "";
+    const CHUNK = 0x8000;
+    for (let i = 0; i < sub.length; i += CHUNK) {
+      bin += String.fromCharCode(...sub.subarray(i, i + CHUNK));
+    }
+    return btoa(bin);
+  }`;
   const written = [];
   const errors = [];
   for (const j of jobs) {
-    const src = `async () => {
+    const stageSrc = `async () => {
       const m = window._EXTAPI_ROOT_?.pcb_ManufactureData;
       if (!m) return { __error: "pcb_ManufactureData unavailable" };
       const f = await ${j.expr};
       if (!f || typeof f.arrayBuffer !== "function") return { __error: "empty or null File returned" };
       const bytes = new Uint8Array(await f.arrayBuffer());
-      let bin = "";
-      const CHUNK = 0x8000;
-      for (let i = 0; i < bytes.length; i += CHUNK) {
-        bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+      if (bytes.length <= ${FAB_CHUNK_BYTES}) {
+        const enc = ${encodeSliceJs};
+        return { __ok: true, result: { size: bytes.length, b64: enc(bytes, 0, bytes.length), origName: f.name || "" } };
       }
-      return { __ok: true, result: { size: bytes.length, b64: btoa(bin), origName: f.name || "" } };
+      window.__easyedaFabTmp = bytes;
+      return { __ok: true, result: { size: bytes.length, chunked: true, origName: f.name || "" } };
     }`;
     try {
-      const res = unwrap(await cdpEval(src, "pcb"));
-      if (res?.__error || res?.error || !res?.b64) {
-        errors.push({ kind: j.kind, error: res?.__error || res?.error || "empty response" });
+      const res = unwrap(await cdpEval(stageSrc, "pcb"));
+      if (res?.__error || res?.error) {
+        errors.push({ kind: j.kind, error: res?.__error || res?.error });
         continue;
       }
+      let buf;
+      let chunkCount = 0;
+      if (res?.chunked) {
+        const parts = [];
+        try {
+          for (let offset = 0; offset < res.size; offset += FAB_CHUNK_BYTES) {
+            const end = Math.min(offset + FAB_CHUNK_BYTES, res.size);
+            const pullSrc = `async () => {
+              const bytes = window.__easyedaFabTmp;
+              if (!bytes) return { __error: "missing __easyedaFabTmp" };
+              const enc = ${encodeSliceJs};
+              return { __ok: true, result: { b64: enc(bytes, ${offset}, ${end}) } };
+            }`;
+            const chunk = unwrap(await cdpEval(pullSrc, "pcb"));
+            if (!chunk?.b64) throw new Error(`empty chunk at ${offset}..${end}`);
+            parts.push(Buffer.from(chunk.b64, "base64"));
+            chunkCount++;
+          }
+        } finally {
+          await cdpEval(`async () => { delete window.__easyedaFabTmp; return { __ok: true, result: true }; }`, "pcb").catch(() => {});
+        }
+        buf = Buffer.concat(parts);
+        if (buf.length !== res.size) {
+          throw new Error(`chunked byte mismatch: expected ${res.size}, got ${buf.length}`);
+        }
+      } else {
+        if (!res?.b64) {
+          errors.push({ kind: j.kind, error: "empty response" });
+          continue;
+        }
+        buf = Buffer.from(res.b64, "base64");
+      }
       const outPath = join(outDir, j.filename);
-      writeFileSync(outPath, Buffer.from(res.b64, "base64"));
-      written.push({ kind: j.kind, name: j.filename, path: outPath, size: res.size });
+      writeFileSync(outPath, buf);
+      written.push({ kind: j.kind, name: j.filename, path: outPath, size: buf.length, ...(chunkCount ? { chunks: chunkCount } : {}) });
     } catch (e) {
       errors.push({ kind: j.kind, error: e?.message || String(e) });
     }
