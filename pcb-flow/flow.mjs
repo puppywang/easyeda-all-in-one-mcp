@@ -1,154 +1,62 @@
 // pcb-flow: coarse-grained PCB layout/routing steps for EasyEDA Pro, driven over CDP.
-// Geometry is solved by engines (SA placer, Freerouting), the editor only receives finished results.
+// Geometry is solved by engines (SA placer, Freerouting 2.6 / fastroute), the editor only receives finished results.
 // Every step reads/writes files under a per-board `workDir` holding `floorplan.json` (the board spec).
 //
 // floorplan.json keys: board_half, edge_margin, clearance, barrier[x0,x1] (optional isolation strip),
 //   bus_nets (nets of the left domain), fixed {des:{x,y,rot}}, weights, t_start, t_end,
 //   net_rules {default|<net>: {width, clearance}}, pours [{net, x0, x1}],
 //   stitch [{net, x_range, count, min_spacing}], silk {pin_label_connector}
-import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureRouter, routerName, routerStatus, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
-const JAR = process.env.FREEROUTING_JAR || [join(FLOW_DIR, "freerouting-2.1.0.jar"),
-  join(process.env.LOCALAPPDATA || FLOW_DIR, "easyeda-mcp", "routers", "freerouting-2.1.0", "freerouting-2.1.0.jar")].find((p) => existsSync(p))
-  || join(FLOW_DIR, "freerouting-2.1.0.jar");
 const PY = process.env.PYTHON || "python";
 const snippet = (name) => readFileSync(join(FLOW_DIR, "js", name), "utf-8").trim().replace(/;\s*$/, "");
 
-function parseJavaMajor(bin) {
-  try {
-    const r = spawnSync(bin, ["-version"], { encoding: "utf-8", timeout: 5000 });
-    const txt = ((r.stdout || "") + (r.stderr || "")).trim();
-    const m = txt.match(/version\s+"(\d+)/);
-    return m ? Number(m[1]) : null;
-  } catch {
-    return null;
-  }
-}
-
-function findJava21() {
-  const exe = process.platform === "win32" ? "java.exe" : "java";
-  const cands = [];
-  if (process.env.FREEROUTING_JAVA) cands.push(process.env.FREEROUTING_JAVA);
-  if (process.env.JAVA21_HOME) cands.push(join(process.env.JAVA21_HOME, "bin", exe));
-  const scanBase = (base, depth = 2) => {
-    if (!base || !existsSync(base)) return;
-    if (existsSync(join(base, "bin", exe))) cands.push(join(base, "bin", exe));
-    if (depth <= 0) return;
-    try {
-      for (const d of readdirSync(base, { withFileTypes: true })) {
-        if (d.isDirectory()) scanBase(join(base, d.name), depth - 1);
-      }
-    } catch {}
-  };
-  if (process.env.LOCALAPPDATA) scanBase(join(process.env.LOCALAPPDATA, "easyeda-mcp", "jdk-21"), 2);
-  for (const root of [
-    "C:\\Program Files\\Microsoft",
-    "C:\\Program Files\\Eclipse Adoptium",
-    "C:\\Program Files\\Java",
-    "/usr/lib/jvm",
-  ]) {
-    if (!existsSync(root)) continue;
-    try {
-      for (const d of readdirSync(root, { withFileTypes: true })) {
-        if (d.isDirectory() && /2[1-9]|3\d/.test(d.name)) scanBase(join(root, d.name), 1);
-      }
-    } catch {}
-  }
-  cands.push("java");
-  const seen = new Set();
-  const checked = [];
-  for (const c of cands) {
-    if (!c || seen.has(c)) continue;
-    seen.add(c);
-    if (c !== "java" && !existsSync(c)) continue;
-    const major = parseJavaMajor(c);
-    checked.push(`${c}=Java${major ?? "?"}`);
-    if (major !== null && major >= 21) return c;
-  }
-  throw new Error(
-    `Freerouting requires Java 21+ (checked: ${checked.join(", ") || "none"}). ` +
-    `Install portable JDK 21 to %LOCALAPPDATA%\\easyeda-mcp\\jdk-21 or set FREEROUTING_JAVA / JAVA21_HOME.`
-  );
-}
-
-// ---- autorouter engines: all take the prepared DSN and write a Specctra SES ----------------------------------
-// freerouting     Freerouting jar through RunFreerouting.java (Java 21+; FREEROUTING_JAR, default 2.1.0)
-// freerouting-cli Freerouting 2.5+ native CLI (FREEROUTING_CLI, or %LOCALAPPDATA%\easyeda-mcp\routers\freerouting-<ver>\)
-// fastroute       Rust port of Freerouting (FASTROUTE, or %LOCALAPPDATA%\easyeda-mcp\routers\fastroute-<ver>\)
-// default: Freerouting 2.5+ CLI when installed, else the 2.1.0 jar
-function defaultEngine() {
-  if (process.env.PCB_FLOW_ROUTER) return process.env.PCB_FLOW_ROUTER;
-  try { findRouterExe("FREEROUTING_CLI", "freerouting", "freerouting-cli"); return "freerouting-cli"; } catch { return "freerouting"; }
-}
-const ROUTERS_DIR = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "easyeda-mcp", "routers") : join(FLOW_DIR, "routers");
-const EXE = process.platform === "win32" ? ".exe" : "";
-
-function findRouterExe(envVar, prefix, exeName) {
-  if (process.env[envVar]) {
-    if (existsSync(process.env[envVar])) return process.env[envVar];
-    throw new Error(`${envVar}=${process.env[envVar]} does not exist`);
-  }
-  const ver = (n) => n.slice(prefix.length + 1).split(".").map((x) => parseInt(x, 10) || 0);
-  const newer = (a, b) => { const x = ver(a), y = ver(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return y[i] - x[i]; return 0; };
-  const dirs = existsSync(ROUTERS_DIR) ? readdirSync(ROUTERS_DIR).filter((n) => n.startsWith(prefix + "-")).sort(newer) : [];
-  for (const d of dirs) {
-    const stack = [[join(ROUTERS_DIR, d), 0]];
-    while (stack.length) {
-      const [p, depth] = stack.pop();
-      if (existsSync(join(p, exeName + EXE))) return join(p, exeName + EXE);
-      if (depth < 2) for (const e of readdirSync(p, { withFileTypes: true })) if (e.isDirectory()) stack.push([join(p, e.name), depth + 1]);
-    }
-  }
-  throw new Error(`${exeName} not found: set ${envVar} or unpack it under ${join(ROUTERS_DIR, prefix + "-<version>")}`);
-}
-
+// ---- autorouters: DSN in, Specctra SES out (see routers.mjs; installed on first use) -------------------------
+// freerouting  Freerouting 2.6 native CLI (default)      fastroute  Rust port of Freerouting (optional)
 const hms = (sec) => [sec / 3600, (sec % 3600) / 60, sec % 60].map((v) => String(Math.floor(v)).padStart(2, "0")).join(":");
+const pickEngine = (engine, spec = {}) => routerName(engine || spec.router || process.env.PCB_FLOW_ROUTER || DEFAULT_ROUTER);
 
-function runRouter(engine, dsn, ses, { passes, timeoutSec, reportPath, optimize = true }) {
-  // CLI engines get the time budget themselves and write their best result; the hard kill is only a backstop
+// Settings that only applied to the removed Freerouting 2.1.0 jar: reported so a stale setup is noticed.
+function legacyWarnings() {
+  const old = ["FREEROUTING_JAR", "FREEROUTING_JAVA", "JAVA21_HOME"].filter((k) => process.env[k]);
+  return old.length ? [`ignored (the Freerouting 2.1.0 jar is no longer used): ${old.join(", ")}`] : [];
+}
+
+function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, optimize = true }) {
+  // the router gets the time budget itself and writes its best result; the hard kill is only a backstop
   const opts = { encoding: "utf-8", timeout: (timeoutSec + 30) * 1000, maxBuffer: 256 << 20, killSignal: "SIGKILL",
     env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true" } };
+  const budget = Math.max(10, timeoutSec - 5);
   let p, st = {};
-  if (engine === "fastroute") {
+  if (name === "fastroute") {
     rmSync(reportPath, { force: true });
-    p = spawnSync(findRouterExe("FASTROUTE", "fastroute", "fastroute"),
-      ["-de", dsn, "-do", ses, "-mp", String(passes), `--max-time=${Math.max(10, timeoutSec - 5)}`, `--report=${reportPath}`,
-        ...(optimize ? [] : ["--router.optimizer.enabled=false"])], opts);
+    p = spawnSync(exe, ["-de", dsn, "-do", ses, "-mp", String(passes), `--max-time=${budget}`, `--report=${reportPath}`,
+      ...(optimize ? [] : ["--router.optimizer.enabled=false"])], opts);
     try {
       const r = JSON.parse(readFileSync(reportPath, "utf-8")).stats;
       st = { incomplete: r.unrouted, vias: r.vias, violations: r.violations - (r.violations_unfixable || 0) };
     } catch {}
-  } else if (engine === "freerouting-cli") {
-    p = spawnSync(findRouterExe("FREEROUTING_CLI", "freerouting", "freerouting-cli"),
-      ["-de", dsn, "-do", ses, `--router.autorouter.max_passes=${passes}`, `--router.job_timeout=${hms(Math.max(10, timeoutSec - 5))}`,
-        ...(optimize ? [] : ["--router.optimizer.enabled=false"]),
-        "--router.optimizer.max_threads=16", "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true",
-        "--profile.allow_telemetry=false"], opts);
+  } else {
+    p = spawnSync(exe, ["-de", dsn, "-do", ses, `--router.autorouter.max_passes=${passes}`, `--router.job_timeout=${hms(budget)}`,
+      ...(optimize ? [] : ["--router.optimizer.enabled=false"]),
+      "--router.optimizer.max_threads=16", "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true",
+      "--profile.allow_telemetry=false"], opts);
     const log = (p.stdout || "") + (p.stderr || "");
-    const pre = +(log.match(/Board has (\d+) pre-existing clearance/) || [])[1] || 0; // e.g. pads inside one part
+    const pre = +(log.match(/Board has (\d+) pre-existing clearance/) || [])[1] || 0; // e.g. pads inside one footprint
     const m = [...log.matchAll(/incomplete connections: (\d+), clearance violations: (\d+)/g)].pop()
       || [...log.matchAll(/\((\d+) unrouted and (\d+) violations\)/g)].pop();
-    if (m) st = { incomplete: +m[1], violations: +m[2] - pre };
-  } else if (engine === "freerouting") {
-    p = spawnSync(findJava21(), ["-cp", JAR, join(FLOW_DIR, "RunFreerouting.java"), dsn, ses, String(passes), "1"],
-      { ...opts, timeout: timeoutSec * 1000 });
-    const out = (p.stdout || "") + (p.stderr || "");
-    const i = out.lastIndexOf("\n{");
-    if (i >= 0) {
-      try {
-        const j = JSON.parse(out.slice(i + 1, out.indexOf("\n}", i) + 2));
-        st = { incomplete: j.connections?.incomplete_count, vias: j.vias?.total_count, violations: j.clearance_violations?.total_count };
-      } catch {}
-    }
-  } else {
-    throw new Error(`unknown router engine '${engine}' (freerouting | freerouting-cli | fastroute)`);
+    if (m) st = { incomplete: +m[1], violations: +m[2] - pre, preExistingViolations: pre };
   }
-  return { engine, ok: p.status === 0 && !p.error, timedOut: !!p.error, log: (p.stdout || "") + (p.stderr || ""),
-    incomplete: st.incomplete ?? null, vias: st.vias ?? null, violations: st.violations ?? null };
+  const sesTxt = existsSync(ses) ? readFileSync(ses, "utf-8") : "";
+  return { engine: name, version: ROUTERS[name].version, ok: p.status === 0 && !p.error && !!sesTxt, timedOut: !!p.error,
+    log: (p.stdout || "") + (p.stderr || ""), sesTxt, incomplete: st.incomplete ?? null,
+    vias: st.vias ?? (sesTxt ? (sesTxt.match(/\(via /g) || []).length : null), violations: st.violations ?? null,
+    preExistingViolations: st.preExistingViolations };
 }
 
 // evalFn(src) runs an async-function source in the editor page and returns its value.
@@ -199,23 +107,23 @@ export function makeFlow({ evalFn, cdpSend }) {
 
     async autoroute(dir, { tag = "route", passes = 30, timeoutSec = 150, doImport = true, engine, optimize = true } = {}) {
       const s = spec(dir);
+      const name = pickEngine(engine, s);
+      const router = await ensureRouter(name); // downloads the pinned release on first use
       const { text } = await run("export_dsn.js");
       writeFileSync(w(dir, `${tag}_raw.dsn`), text);
-      const eng = engine || s.router || defaultEngine();
-      // Freerouting 2.1.0 cannot connect to declared planes (RC4: 116 connections left unrouted): give it the old DSN
-      const planes = eng === "freerouting" && !s.dsn_planes ? "off" : "";
-      py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json"), planes]);
+      py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
       const sesPath = w(dir, `${tag}.ses`);
       rmSync(sesPath, { force: true }); // a stale SES from an earlier run must not be imported after a failure
       const t0 = Date.now();
-      const r = runRouter(eng, w(dir, `${tag}.dsn`), sesPath, { passes, timeoutSec, optimize, reportPath: w(dir, `${tag}.report.json`) });
+      const r = runRouter(name, router.path, w(dir, `${tag}.dsn`), sesPath, { passes, timeoutSec, optimize, reportPath: w(dir, `${tag}.report.json`) });
       writeFileSync(w(dir, `${tag}.log`), r.log);
-      const sesTxt = existsSync(sesPath) ? readFileSync(sesPath, "utf-8") : "";
-      const sesVias = sesTxt ? (sesTxt.match(/\(via /g) || []).length : null;
-      const res = { tag, engine: r.engine, routed: !!sesTxt && r.ok, timedOut: r.timedOut, seconds: (Date.now() - t0) / 1000,
-        incomplete: r.incomplete, vias: r.vias ?? sesVias, sesVias, clearanceViolations: r.violations };
+      const res = { tag, engine: `${r.engine} ${r.version}`, routed: r.ok, timedOut: r.timedOut, seconds: (Date.now() - t0) / 1000,
+        incomplete: r.incomplete, vias: r.vias, clearanceViolations: r.violations, ses: sesPath,
+        ...(router.downloaded ? { installed: router.path } : {}) };
+      const warn = legacyWarnings();
+      if (warn.length) res.warnings = warn;
       if (res.routed && doImport) {
-        res.imported = await run("import_ses.js", { ses: sesTxt });
+        res.imported = await run("import_ses.js", { ses: r.sesTxt });
         res.widths = await run("set_widths.js", { rules: s.net_rules }); // SES import resets widths to default
       }
       return res;
@@ -224,8 +132,8 @@ export function makeFlow({ evalFn, cdpSend }) {
     // Route every placement candidate, rank by (unrouted, vias, track length), re-apply + re-route the winner.
     async explore(dir, opts = {}) {
       const cands = JSON.parse(readFileSync(w(dir, "candidates.json"), "utf-8"));
-      // Freerouting is randomised (same placement: 0..4 vias across runs), so route each candidate `trials` times.
-      const trials = opts.trials || 3;
+      // Freerouting 2.6 without the optimizer is deterministic: one run per candidate is enough by default
+      const trials = opts.trials || 1;
       const better = (a, b) => (a.incomplete ?? 1e9) - (b.incomplete ?? 1e9) || (a.vias ?? 1e9) - (b.vias ?? 1e9);
       const rows = [];
       for (const c of cands) {
@@ -243,12 +151,46 @@ export function makeFlow({ evalFn, cdpSend }) {
       rows.sort((a, b) => { const x = key(a), y = key(b); for (let k = 0; k < 3; k++) if (x[k] !== y[k]) return x[k] - y[k]; return 0; });
       const best = rows[0];
       await flow.applyPlacement(dir, best.seed);
-      // Freerouting is not deterministic: import the very SES that won instead of routing again
+      // import the very SES that won instead of routing again (the optimizer is multi-threaded, not reproducible)
       const final = { ...best,
         imported: await run("import_ses.js", { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8") }),
         widths: await run("set_widths.js", { rules: spec(dir).net_rules }) };
       writeFileSync(w(dir, "explore.json"), JSON.stringify({ rows, best: best.seed, final }, null, 1));
       return { ranking: rows.map(({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations }) => ({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations })), best: best.seed, final };
+    },
+
+    // Install (if needed) and report the autorouters; no editor needed.
+    async routerSetup({ engine, download = true } = {}) {
+      const names = engine ? [routerName(engine)] : Object.keys(ROUTERS);
+      const out = {};
+      for (const n of names) {
+        try {
+          const r = download && (engine || n === DEFAULT_ROUTER) ? await ensureRouter(n) : routerStatus(n);
+          out[n] = { version: r.version, path: r.path, source: r.source, downloaded: !!r.downloaded, home: ROUTERS[n].home, license: ROUTERS[n].license };
+        } catch (e) {
+          out[n] = { error: e.message, ...routerStatus(n) };
+        }
+      }
+      const warn = legacyWarnings();
+      return { default: DEFAULT_ROUTER, routers: out, ...(warn.length ? { warnings: warn } : {}) };
+    },
+
+    // Route any Specctra DSN file (EasyEDA, KiCad, ...) to a SES without the editor.
+    async routeDsn({ dsn, ses, engine, passes = 30, timeoutSec = 150, optimize = true }) {
+      if (!existsSync(dsn)) throw new Error(`DSN not found: ${dsn}`);
+      const name = pickEngine(engine);
+      const router = await ensureRouter(name);
+      const sesPath = ses || dsn.replace(/\.dsn$/i, "") + ".ses";
+      rmSync(sesPath, { force: true });
+      const t0 = Date.now();
+      const r = runRouter(name, router.path, dsn, sesPath, { passes, timeoutSec, optimize, reportPath: sesPath.replace(/\.ses$/i, "") + ".report.json" });
+      const logPath = sesPath.replace(/\.ses$/i, "") + ".log";
+      writeFileSync(logPath, r.log);
+      const warn = legacyWarnings();
+      return { engine: `${r.engine} ${r.version}`, routed: r.ok, timedOut: r.timedOut, seconds: (Date.now() - t0) / 1000,
+        incomplete: r.incomplete, vias: r.vias, clearanceViolations: r.violations, preExistingViolations: r.preExistingViolations,
+        ses: r.ok ? sesPath : null, log: logPath, ...(router.downloaded ? { installed: router.path } : {}),
+        ...(warn.length ? { warnings: warn } : {}) };
     },
 
     async pours(dir) {

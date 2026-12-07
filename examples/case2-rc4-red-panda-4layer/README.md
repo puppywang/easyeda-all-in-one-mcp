@@ -12,7 +12,7 @@
 - **4 层 PCB 一键构建与 `0` DRC 全闭环**：
   - `sch_update_to_pcb`：`86` 个封装、`59` 个网络无头导入 `PCB1`；
   - `pcb_setup_board`：一键设置 **4 层铜箔**、`95 × 65 mm`（2 mm 倒角）Layer 11 板框、`POWER / CAN_DIFF / USB_DIFF` 3 个网络类、5 对差分对，并通过 V4.1 `overwriteCurrentRuleConfiguration` 将差分对长度容差激活为 `120 mm`（适配 CAN-FD ≤5 Mbps / USB-FS）；
-  - `pcb-flow`：`apply_place.js` 按位号优先对齐防封装互换（`0` 焊盘重叠）、`dsn_prep.py` 自动识别并外扩无网络圆形 NPTH/槽孔焊盘 `+13.0 mil` 防走线压孔、`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py` 精确避让、`RunFreerouting.java` 直接序列化最终 0 未布线 `job.board` 消除旧版 SES 错版与百万分辨率评分偏差；
+  - `pcb-flow`：`apply_place.js` 按位号优先对齐防封装互换（`0` 焊盘重叠）、`dsn_prep.py` 自动识别并外扩无网络圆形 NPTH/槽孔焊盘 `+13.0 mil` 防走线压孔、`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py` 精确避让、自动布线使用内置的 Freerouting 2.6 原生 CLI（首次使用自动下载，DSN 中声明 GND/+3V3 平面）；
   - 实测 **59.1 s** 完成 4 层 100% 自动布线（`incomplete: 0`、`1301` 条走线、总长 `4069.1 mm`：Top `2066.1 mm` / Bottom `647.9 mm` / Inner1 `560.8 mm` / Inner2 `794.2 mm`，`126` 个过孔含 `12` 个缝合过孔，`vias: 114 == sesVias: 114`），`Inner1 (GND)` 与 `Inner2 (+3V3)` 内电层铺铜重建 `2/2`，**`pcb_Drc.check(true, false, true)` 返回 `[]`（Clearance / Connection / Netlist / Differential Pair 全部 `0` 错误）**并保存。
 
 ## 运行方式

@@ -282,7 +282,7 @@ async function main() {
     const stitch = await mcp.callTool("pcb_flow_stitch", { workDir: WORK_DIR });
     console.log("pcb_flow_stitch:", JSON.stringify(stitch));
 
-    // Run Freerouting 2.1.0 via RunFreerouting.java (auto-detects JDK 21+)
+    // Autoroute with the built-in Freerouting 2.6 native CLI (downloaded and verified on first use)
     try {
       const ar = await mcp.callTool("pcb_flow_autoroute", { workDir: WORK_DIR, passes: 25, timeoutSec: 300 }, 330000);
       console.log("pcb_flow_autoroute:", JSON.stringify(ar));

@@ -1,0 +1,138 @@
+// Autorouters used by pcb-flow, installed on demand so no harness has to find or set one up itself:
+// a pinned release from the project's official GitHub page, SHA256-verified, unpacked under
+// <routers dir>/<name>-<version>/ (Windows: %LOCALAPPDATA%\easyeda-mcp\routers; else $XDG_DATA_HOME or ~/.local/share).
+// The routers run as separate processes (DSN in, SES out); they are GPL-3.0 and are downloaded, not redistributed here.
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const gh = (repo, tag) => (asset) => `https://github.com/${repo}/releases/download/${tag}/${asset}`;
+
+export const ROUTERS = {
+  // Freerouting native CLI (no Java). Deterministic without the optimizer; reads planes and diff pairs from the DSN.
+  freerouting: {
+    version: "2.6.0", exe: "freerouting-cli", env: "FREEROUTING_CLI", license: "GPL-3.0",
+    home: "https://github.com/freerouting/freerouting", url: gh("freerouting/freerouting", "v2.6.0"),
+    assets: {
+      "win32-x64": ["freerouting-cli-2.6.0-windows-x64.zip", "2a93b1521468a2c8f27dadd2ac891b831448968e1ab8d5d3cf390d73b7fec263"],
+      "linux-x64": ["freerouting-cli-2.6.0-linux-x64.tar.gz", "dafccebde17577c6752e755eaba40504a6b37df03842b57be8b1bc9d17132445"],
+      "linux-arm64": ["freerouting-cli-2.6.0-linux-arm64.tar.gz", "fdbe82a36a1ae1e937819670630cfb5d05e6844850afc0144792e5d6c4ca9ab5"],
+      "darwin-arm64": ["freerouting-cli-2.6.0-macos-arm64.tar.gz", "3ddca95100520dcb8390e88c6b35ea0609a33e58c4c1892cc78f37f7a645ff5e"],
+      "darwin-x64": ["freerouting-cli-2.6.0-macos-x64.tar.gz", "f10fc56f6a3683a1de179707713e6604da7422ab0b9d16ba53b10a4d7c763ee5"],
+    },
+  },
+  // fastroute: Rust port of Freerouting. Optional; weaker plane handling on RC4 (see free-router docs/router-engine-trial.md).
+  fastroute: {
+    version: "0.1.16", exe: "fastroute", env: "FASTROUTE", license: "GPL-3.0",
+    home: "https://github.com/parisxmas/fastroute", url: gh("parisxmas/fastroute", "v0.1.16"),
+    assets: {
+      "win32-x64": ["fastroute-0.1.16-windows-x64.zip", "851566bcb2901c24a2692c153507c46ab75a56344a6156665d9b9dfb804ef1ed"],
+      "win32-arm64": ["fastroute-0.1.16-windows-arm64.zip", "3661b325a64fff8a4da92effd26e009cf05dab08a4c71239247b8570b40f7253"],
+      "linux-x64": ["fastroute-0.1.16-linux-x64.tar.gz", "7caceb25dcd0f0acdd59f314ac9739c8acb7fabbbdbe62519d0e61e03d35b59a"],
+      "linux-arm64": ["fastroute-0.1.16-linux-arm64.tar.gz", "23b80239e8d9315490a1d075fa2abc9fee45800799f3191b07e797b47f7a4af1"],
+      "darwin-arm64": ["fastroute-0.1.16-macos-arm64.tar.gz", "bd2040500455edd10b953ec5a1053a050017d394efd7c1d37d6f8da008b36f4c"],
+      "darwin-x64": ["fastroute-0.1.16-macos-x64.tar.gz", "b6af6a73aeaf46a878367c3c1ef6e4c2300d31146dd5b1f636aecd3e7aefd2df"],
+    },
+  },
+};
+
+// Accepted engine names -> router. "freerouting-cli" was the name for one release; the 2.1.0 jar is gone.
+const ALIASES = { freerouting: "freerouting", "freerouting-cli": "freerouting", fastroute: "fastroute" };
+export const ENGINES = Object.keys(ALIASES);
+export const DEFAULT_ROUTER = "freerouting";
+
+export function routerName(engine) {
+  const n = ALIASES[engine || DEFAULT_ROUTER];
+  if (!n) throw new Error(`unknown router engine '${engine}' (${ENGINES.join(" | ")})`);
+  return n;
+}
+
+export function routersDir() {
+  if (process.env.EASYEDA_MCP_ROUTERS) return process.env.EASYEDA_MCP_ROUTERS;
+  if (process.env.LOCALAPPDATA) return join(process.env.LOCALAPPDATA, "easyeda-mcp", "routers");
+  return join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "easyeda-mcp", "routers");
+}
+
+const EXE = process.platform === "win32" ? ".exe" : "";
+const platformKey = () => `${process.platform}-${process.arch}`;
+
+function findExe(dir, exeName, depth = 3) {
+  if (!existsSync(dir)) return null;
+  if (existsSync(join(dir, exeName + EXE))) return join(dir, exeName + EXE);
+  if (depth <= 0) return null;
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (e.isDirectory()) {
+      const p = findExe(join(dir, e.name), exeName, depth - 1);
+      if (p) return p;
+    }
+  }
+  return null;
+}
+
+/** Where a router is (or would be) installed: { name, version, path|null, source: env|installed|missing, dir }. */
+export function routerStatus(name) {
+  const r = ROUTERS[name];
+  const dir = join(routersDir(), `${name}-${r.version}`);
+  if (process.env[r.env]) {
+    const p = process.env[r.env];
+    return { name, version: "custom", path: existsSync(p) ? p : null, source: "env", env: r.env, dir };
+  }
+  const path = findExe(dir, r.exe);
+  return { name, version: r.version, path, source: path ? "installed" : "missing", dir,
+    asset: (r.assets[platformKey()] || [])[0] || null, home: r.home, license: r.license };
+}
+
+const pending = new Map();
+
+/** Path of the router's executable, downloading and verifying the pinned release on first use. */
+export async function ensureRouter(engine, { download = true } = {}) {
+  const name = routerName(engine);
+  const st = routerStatus(name);
+  if (st.source === "env") {
+    if (!st.path) throw new Error(`${st.env}=${process.env[st.env]} does not exist`);
+    return { ...st, downloaded: false };
+  }
+  if (st.path) return { ...st, downloaded: false };
+  if (!download) throw new Error(`${name} ${ROUTERS[name].version} is not installed (run pcb_flow_router_setup)`);
+  if (!pending.has(name)) pending.set(name, install(name).finally(() => pending.delete(name)));
+  await pending.get(name);
+  const done = routerStatus(name);
+  if (!done.path) throw new Error(`${name}: installed to ${done.dir} but ${ROUTERS[name].exe}${EXE} was not found inside`);
+  return { ...done, downloaded: true };
+}
+
+async function install(name) {
+  const r = ROUTERS[name];
+  const a = r.assets[platformKey()];
+  if (!a) throw new Error(`${name} ${r.version} has no build for ${platformKey()}; set ${r.env} to a local ${r.exe} binary`);
+  const [asset, sha] = a;
+  const root = routersDir();
+  mkdirSync(root, { recursive: true });
+  const tmp = join(root, `.tmp-${name}-${process.pid}-${Date.now()}`);
+  mkdirSync(tmp, { recursive: true });
+  try {
+    const res = await fetch(r.url(asset), { redirect: "follow", signal: AbortSignal.timeout(10 * 60 * 1000) });
+    if (!res.ok) throw new Error(`download ${r.url(asset)}: HTTP ${res.status}`);
+    const buf = Buffer.from(await res.arrayBuffer());
+    const got = createHash("sha256").update(buf).digest("hex");
+    if (got !== sha) throw new Error(`${asset}: SHA256 ${got} does not match the pinned ${sha}`);
+    const archive = join(tmp, asset);
+    writeFileSync(archive, buf);
+    const out = join(tmp, "x");
+    mkdirSync(out);
+    // Windows 10+ ships bsdtar (reads .zip); Git's GNU tar on PATH would not, so call it by full path
+    const tar = process.platform === "win32" ? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe") : "tar";
+    const x = spawnSync(tar, ["-xf", archive, "-C", out], { encoding: "utf-8", timeout: 5 * 60 * 1000 });
+    if (x.status !== 0) throw new Error(`unpack ${asset}: ${(x.stderr || x.error?.message || "").slice(-500)}`);
+    const exe = findExe(out, r.exe);
+    if (!exe) throw new Error(`${asset} does not contain ${r.exe}${EXE}`);
+    if (process.platform !== "win32") chmodSync(exe, 0o755);
+    const dir = join(root, `${name}-${r.version}`);
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(out, dir);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}

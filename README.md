@@ -31,7 +31,7 @@
    - `sch_wire_batch`、`sch_connect_pins` & `sch_draw_section`：支持正交点对点直连、共享电源/地轨（双遍同网去重 + T 型交汇拆分）、显式 `rotation`/`mirror` 与朝左 `NetPort` 自动 `180°` 正字排布、`showWireNet` 控制、步长为 `4` 的合并导线包围盒防重影/邻脚碰撞预检，兼顾“零短路”与“人类可读的模块化图纸”；
    - `sch_build_netlist` & 结构化 `sch_run_drc`：绕过原生返回空的接口，直接由图元重建网表，并返回带 `rule / type / samples` 的 DRC 摘要；
    - `sch_update_to_pcb`：自动触发 `importChanges` 并点击「确认导入信息 → 应用修改」模态弹窗，完成无头转 PCB 与保存。
-4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 倒角板框、网络类、差分对及 V4.1 差分对长度容差激活（`overwriteCurrentRuleConfiguration`）；`pcb-flow` 包含 `apply_place.js` 按位号优先对齐防同封装互换、`dsn_prep.py` 无网络 NPTH/槽孔焊盘安全外扩、`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py`/丝印避让，以及 `RunFreerouting.java` 直接导出最终 0 未布线板的 SES 并修复百万级 DSN 分辨率惩罚系数，支持 4 层内电层铺铜、缝合过孔、严格 DRC 与截图导出。
+4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 倒角板框、网络类、差分对及 V4.1 差分对长度容差激活（`overwriteCurrentRuleConfiguration`）；`pcb-flow` 包含 `apply_place.js` 按位号优先对齐防同封装互换、`dsn_prep.py` 无网络 NPTH/槽孔焊盘安全外扩、`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py`/丝印避让，以及内置的 Freerouting 2.6 自动布线（首次使用自动下载并校验，DSN 中声明电源/地平面），支持 4 层内电层铺铜、缝合过孔、严格 DRC 与截图导出。
 
 ---
 
@@ -40,10 +40,10 @@
 ### 前置依赖
 - **Node.js `>= 20`**
 - **Python `>= 3.10`**（仅用标准库运行 `pcb-flow` 布局/铺铜计算；运行 `inventory/sync_orders.py` 在线拉取订单时额外需要 `pip install requests`）
-- **可选（使用本地 Freerouting 时需要）**：**JDK `21+`** 与 `freerouting-2.1.0.jar`（`flow.mjs` 内置 `findJava21()` 会自动按优先级探测 `FREEROUTING_JAVA`、`JAVA21_HOME`、`%LOCALAPPDATA%\easyeda-mcp\jdk-21`、系统安装目录及 `PATH`）。若不安装 Java 21，也可直接调用新增的 `pcb_flow_native_autoroute` 驱动 EasyEDA Pro V4.1+ 内置极速布线引擎完成无 Java 自动布线。
-- **推荐（自动布线引擎）**：[Freerouting 2.6 原生 CLI](https://github.com/freerouting/freerouting/releases)（`freerouting-cli-<版本>-windows-x64.zip`，免 Java），解压到 `%LOCALAPPDATA%\easyeda-mcp\routers\freerouting-<版本>\` 或设置 `FREEROUTING_CLI`；装好后 `pcb_flow_autoroute` 默认使用它。可选 [fastroute](https://github.com/parisxmas/fastroute/releases)（Rust 移植版，放到 `routers\fastroute-<版本>\` 或设置 `FASTROUTE`）。
-  - 选择引擎：`pcb_flow_autoroute` / `pcb_flow_explore` 的 `engine` 参数（`freerouting-cli` | `fastroute` | `freerouting`），或 `floorplan.json` 的 `"router"`，或环境变量 `PCB_FLOW_ROUTER`。`optimize: false` 只布线不优化（RC4 约 1 分钟），适合快速试布。
-  - 平面：`dsn_prep.py` 把 `floorplan.json` 的 `pours` 声明为 DSN 平面，默认 `"dsn_planes": "solid"`（只放铺铜的内层标为电源层，不走信号线），电源/地网络改为「短线 + 过孔进平面」。`"shared"` 只声明平面，`"off"` 恢复旧行为。Freerouting 2.1.0 处理不了平面连接，使用它时自动按 `off` 生成 DSN。
+- **自动布线引擎（内置，无需安装 Java）**：`pcb_flow_autoroute` / `pcb_flow_explore` / `pcb_flow_route_dsn` 默认使用 [Freerouting 2.6 原生 CLI](https://github.com/freerouting/freerouting)。首次使用时从官方 GitHub 发布页下载固定版本、校验 SHA256，装到 `%LOCALAPPDATA%\easyeda-mcp\routers\`（Linux/macOS：`~/.local/share/easyeda-mcp/routers/`），之后离线可用；也可以先调 `pcb_flow_router_setup` 预装和查看版本。支持 Windows x64、Linux x64/arm64、macOS arm64/x64。Freerouting 为 GPL-3.0，作为独立进程调用，不随本仓库分发。
+  - 可选引擎 [fastroute](https://github.com/parisxmas/fastroute)（Rust 移植版，`engine: "fastroute"`，同样按需下载）。用自己的二进制：设置 `FREEROUTING_CLI` / `FASTROUTE`。旧的 Freerouting 2.1.0 jar 与 Java 运行器已移除，`FREEROUTING_JAR` / `FREEROUTING_JAVA` / `JAVA21_HOME` 不再生效（设置了会在结果的 `warnings` 里提示）。
+  - 选择引擎：`engine` 参数（`freerouting` | `fastroute`），或 `floorplan.json` 的 `"router"`，或环境变量 `PCB_FLOW_ROUTER`。`optimize: false` 只布线不优化（RC4 约 1 分钟，结果确定），适合快速试布和 `pcb_flow_explore` 排序；`timeoutSec` 是时间预算，到时布线器停下并写出当前最好结果。
+  - 平面：`dsn_prep.py` 把 `floorplan.json` 的 `pours` 声明为 DSN 平面，默认 `"dsn_planes": "solid"`（只放铺铜的内层标为电源层，不走信号线），电源/地网络改为「短线 + 过孔进平面」。`"shared"` 只声明平面，`"off"` 恢复旧行为。
 - **可选（使用 `pcb_flow_analyze` 布局反馈时需要）**：free-router 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
 
 ### 安装步骤
@@ -83,7 +83,7 @@ npm install
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_connect_pins`, `sch_draw_section`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参、分区框架绘制、共享母线与正交直连、全线段防碰撞批量连线、图元重构网表、结构化 DRC、无头转 PCB |
 | **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
-| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_apply_moves`, `pcb_export_fab` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting / 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL 一键导出 |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_apply_moves`, `pcb_export_fab` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL 一键导出 |
 
 ---
 
@@ -110,7 +110,7 @@ node examples/case2-rc4-red-panda-4layer/push_schematic.mjs --build
 node examples/case2-rc4-red-panda-4layer/setup_pcb_4layer.mjs
 ```
 
-- **预期输出**：`86` 颗器件按 6 大功能分区框架摆放，通过 `sch_connect_pins` 与 `sch_draw_section` 完成同区直连/共享电源地轨与 `J1 ↔ J2` 直通排线（网络标签由 `320` 精简至 `153`，朝左 `NetPort` 自动正字旋转、零导线重复标号/碰撞），`320 / 320` 引脚→网络绑定零短路验证（`59` 网络、`0` 重叠、`0` DRC error）；PCB 自动建立 `95 × 65 mm` 4 层板框、3 个网络类与 5 对差分对（差分等长容差激活为 `120 mm`），`RunFreerouting.java` 在 **59.1 s** 内完成 4 层 100% 自动布线（`incomplete: 0`、`1301` 条走线 / `4069.1 mm` / `126` 个过孔含 `12` 个缝合过孔），`Inner1 (GND)` / `Inner2 (+3V3)` 铺铜填充 `2/2`，**严格 DRC 返回 `0` 报错（Clearance / Connection / Netlist / Differential Pair 全 `0`）**并保存。
+- **预期输出**：`86` 颗器件按 6 大功能分区框架摆放，通过 `sch_connect_pins` 与 `sch_draw_section` 完成同区直连/共享电源地轨与 `J1 ↔ J2` 直通排线（网络标签由 `320` 精简至 `153`，朝左 `NetPort` 自动正字旋转、零导线重复标号/碰撞），`320 / 320` 引脚→网络绑定零短路验证（`59` 网络、`0` 重叠、`0` DRC error）；PCB 自动建立 `95 × 65 mm` 4 层板框、3 个网络类与 5 对差分对（差分等长容差激活为 `120 mm`），Freerouting 2.1.0（当时版本，现已换为 2.6）在 **59.1 s** 内完成 4 层 100% 自动布线（`incomplete: 0`、`1301` 条走线 / `4069.1 mm` / `126` 个过孔含 `12` 个缝合过孔），`Inner1 (GND)` / `Inner2 (+3V3)` 铺铜填充 `2/2`，**严格 DRC 返回 `0` 报错（Clearance / Connection / Netlist / Differential Pair 全 `0`）**并保存。
 
 ### 案例 3：USB-C 5V + LED 最小板从零出图（评委在线快速端到端验证）
 
@@ -133,7 +133,7 @@ npm run test:case3
 | G2 | 立创个人订单库存打通与电子参数单位归一化选型 | **已完成** | Case 1（`inventory_search` / `inventory_check_bom` / `inventory_sync`） |
 | G3 | `.elibu` 符号引脚/极性解析与全线段防碰撞批量连线 | **已完成** | `lib_inspect_pinout` + `sch_wire_batch`（Case 2 & Case 3） |
 | G4 | 图元级网表重建、结构化 DRC 与带弹窗自动确认的无头转 PCB | **已完成** | `sch_build_netlist` + `sch_run_drc` + `sch_update_to_pcb` |
-| G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 经 `RunFreerouting.java` 59.1 s 完成 4 层全网布线、`Inner1/Inner2` 铺铜、严格 DRC `0` 错误并保存；同时支持免 Java 原生引擎备选） |
+| G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 经 Freerouting 2.1.0（当时版本）59.1 s 完成 4 层全网布线、`Inner1/Inner2` 铺铜、严格 DRC `0` 错误并保存；同时支持立创原生引擎备选） |
 
 ---
 

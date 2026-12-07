@@ -1618,7 +1618,7 @@ server.registerTool("inventory_check_bom", {
 });
 
 // ---------- pcb-flow: engine-driven placement / routing (see pcb-flow/flow.mjs) ----------
-// Coarse steps instead of primitive-by-primitive drawing: the SA placer and Freerouting solve geometry,
+// Coarse steps instead of primitive-by-primitive drawing: the SA placer and the autorouter solve geometry,
 // the editor only receives finished results. Each step works in `workDir` (must hold floorplan.json).
 const flow = makeFlow({ evalFn: (src) => cdpEval(src), cdpSend: async (m, p) => send(await getConn(), m, p) });
 const workDir = z.string().describe("board work directory containing floorplan.json; outputs go to <workDir>/work/");
@@ -1641,22 +1641,44 @@ flowTool("pcb_flow_apply_placement", "Apply a placement candidate",
   "Delete all tracks/vias/pours, then move components to candidate `seed` from work/candidates.json.",
   { workDir, seed: z.number() }, ({ workDir, seed }) => flow.applyPlacement(workDir, seed));
 
-const engine = z.enum(["freerouting", "freerouting-cli", "fastroute"]).optional()
-  .describe("autorouter: freerouting (2.1.0 jar via Java), freerouting-cli (Freerouting 2.5+ native CLI) or fastroute (Rust port); " +
-    "default floorplan.json \"router\", env PCB_FLOW_ROUTER, else freerouting-cli when installed under %LOCALAPPDATA%/easyeda-mcp/routers/freerouting-<version>/, else the 2.1.0 jar");
+const engine = z.enum(["freerouting", "fastroute", "freerouting-cli"]).optional()
+  .describe("autorouter: freerouting = Freerouting 2.6 native CLI (default, no Java), fastroute = Rust port (optional); " +
+    "freerouting-cli is an old alias of freerouting. Default: floorplan.json \"router\", env PCB_FLOW_ROUTER, else freerouting. " +
+    "The pinned release is downloaded from GitHub and SHA256-checked on first use (see pcb_flow_router_setup).");
+const routeOpts = {
+  passes: z.number().optional().describe("max autorouter passes (default 30)"),
+  timeoutSec: z.number().optional().describe("time budget; the router stops and keeps its best result (default 150)"),
+  optimize: z.boolean().optional().describe("run the optimizer within timeoutSec (default true); false = route only, ~1 min on RC4, deterministic"),
+  engine,
+};
 
-flowTool("pcb_flow_autoroute", "Autoroute (Freerouting / fastroute)",
+flowTool("pcb_flow_router_setup", "Install / check the autorouters",
+  "Download (first use only) and verify the pinned autorouter release, then report version and path for each router. " +
+  "Freerouting 2.6 native CLI is the default (installed by this call); fastroute only when engine='fastroute'. " +
+  "Install dir: %LOCALAPPDATA%/easyeda-mcp/routers (Windows) or ~/.local/share/easyeda-mcp/routers; override a binary with " +
+  "FREEROUTING_CLI / FASTROUTE. No editor needed. Other autoroute tools install on demand too, so calling this is optional.",
+  { engine, download: z.boolean().optional().describe("false = only report, never download (default true)") },
+  (o) => flow.routerSetup(o));
+
+flowTool("pcb_flow_route_dsn", "Route a Specctra DSN file (no editor)",
+  "Run the autorouter on any Specctra .dsn (EasyEDA, KiCad, ...) and write the .ses next to it (or to `ses`). " +
+  "Returns unrouted connections, vias, new clearance violations (pre-existing ones inside footprints are counted separately), " +
+  "and the SES / log paths. Declare power/ground pours as (plane ...) in the DSN, or they are routed as traces.",
+  { dsn: z.string().describe("absolute path of the .dsn"), ses: z.string().optional().describe("output .ses path (default <dsn>.ses)"), ...routeOpts },
+  (o) => flow.routeDsn(o));
+
+flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "Export Specctra DSN, inject floorplan net_rules, barrier keepout and the pours as planes (floorplan dsn_planes: solid | shared | off), " +
   "run the autorouter headless, import the SES and re-apply net widths. " +
   "Returns unrouted count, vias, clearance violations. Set doImport=false to only score.",
-  { workDir, passes: z.number().optional(), timeoutSec: z.number().optional(), doImport: z.boolean().optional(), engine,
-    optimize: z.boolean().optional().describe("run the optimizer within timeoutSec (default true); false = route only, ~1 min on RC4") },
+  { workDir, doImport: z.boolean().optional(), ...routeOpts },
   ({ workDir, ...o }) => flow.autoroute(workDir, o));
 
 flowTool("pcb_flow_explore", "Route all placement candidates, keep the best",
-  "For every candidate in work/candidates.json: apply, route `trials` times (Freerouting is randomised), keep the best run; " +
-  "rank candidates by (unrouted, vias, HPWL); re-apply the winner and import its winning SES (deterministic).",
-  { workDir, passes: z.number().optional(), timeoutSec: z.number().optional(), trials: z.number().optional().describe("routing runs per candidate (default 3)"), engine }, ({ workDir, ...o }) => flow.explore(workDir, o));
+  "For every candidate in work/candidates.json: apply, route `trials` times, keep the best run; " +
+  "rank candidates by (unrouted, vias, HPWL); re-apply the winner and import its winning SES. Tip: optimize=false for fast ranking.",
+  { workDir, trials: z.number().optional().describe("routing runs per candidate (default 1; the router is deterministic without the optimizer)"), ...routeOpts },
+  ({ workDir, ...o }) => flow.explore(workDir, o));
 
 flowTool("pcb_flow_pours", "Create domain pours + rebuild",
   "Replace all pours with floorplan.pours (each on top+bottom, clipped by board outline), then rebuild copper (Shift+B) and wait for fills.",
@@ -1726,7 +1748,7 @@ flowTool("pcb_flow_apply_moves", "Apply component moves in the editor",
   "(routing is invalid after a placement change) and refreshes work/board.json. Re-route afterwards.",
   { workDir, moves: z.array(flowMove) }, ({ workDir, moves }) => flow.applyMoves(workDir, moves));
 
-flowTool("pcb_flow_native_autoroute", "Autoroute using EasyEDA Pro built-in engine (no Java required)",
+flowTool("pcb_flow_native_autoroute", "Autoroute using the EasyEDA Pro built-in engine",
   "Run EasyEDA Pro V4.1+ pcb_Document.startAutoRouting (ultraFast in-browser or balanced/quality server job) and poll until done.",
   {
     mode: z.enum(["ultraFast", "balanced", "quality"]).optional().describe("Routing engine mode (default ultraFast)"),
