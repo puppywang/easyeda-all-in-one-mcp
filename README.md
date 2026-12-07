@@ -1,0 +1,138 @@
+# EasyEDA-AllInOne-MCP（嘉立创 EDA 专业版全流程与库存协同 MCP）
+
+> **`#嘉立创EDA AI生态热身赛`** · 工具生态赛道（MCP / CLI / SDK / 工作流）
+
+面向 **嘉立创 EDA 专业版（EasyEDA Pro V3.2 – V4.1+）** 的开源多合一 Model Context Protocol（MCP）服务，将 **个人立创商城现货库存检索 → 器件符号解包极性校验 → 批量原理图绘制与零短路审计 → 无头一键转 PCB → 4 层叠层/板框/网络类/差分对参数化 → 引擎驱动 Layout（`pcb-flow` SA 布局 + Freerouting 自动布线 + 多内电层铺铜 + 过孔 + 丝印避让 + DRC 出图）** 打通为可编程闭环。
+
+---
+
+## 1. 核心架构与解决的痛点
+
+```text
+┌──────────────────────┐   stdio JSON-RPC   ┌─────────────────────────────────────┐
+│ Claude Code / Codex  │ ◄────────────────► │      easyeda-all-in-one-mcp         │
+│ Antigravity / Client │     (42 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
+└──────────────────────┘                    │  ├─ inventory/   (立创订单 & 现货库) │
+                                            │  └─ pcb-flow/    (SA布局 + 布线引擎) │
+                                            └─────────┬─────────────────┬─────────┘
+                                      CDP WebSocket   │                 │ chrome-tabs
+                                   (--remote-debug)   ▼                 ▼ (共享标签页)
+                                            ┌─────────────────────────────────────┐
+                                            │ Chrome ── https://pro.lceda.cn/editor │
+                                            │    window._EXTAPI_ROOT_ (eda.* API)  │
+                                            └─────────────────────────────────────┘
+```
+
+针对原生接口与传统桥接方案在实际画板中的痛点做了工程化加固：
+1. **双通道零插件直连**：支持 `--remote-debugging-port=9222` CDP 与无调试端口的 `chrome-tabs` 共享标签页直连网页主世界 `eda.*` API，免除 8787 WS 单端口抢占问题。
+2. **个人库存协同选型**：直连立创订单同步器（`inventory_sync` / `inventory_search` / `inventory_check_bom`），内置电子参数单位归一化（如 `22R ↔ 22Ω`、`4.7k ↔ 4.7kΩ`、`100nF ↔ 0.1uF`），优先复用手头已有元器件与标注 `SO` 发货盒号。
+3. **原理图防坑与批处理**：
+   - `lib_inspect_pinout`：在线解包 `.elibu` 符号 ZIP 并通过二极管三角形图元方向自动识别阴/阳极脚位；
+   - `sch_wire_batch`：写入前执行全线段 5 单位离散碰撞预检，从根源阻断异网共线合并短路；
+   - `sch_build_netlist` & 结构化 `sch_run_drc`：绕过原生返回空的接口，直接由图元重建网表，并返回带 `rule / type / samples` 的 DRC 摘要；
+   - `sch_update_to_pcb`：自动触发 `importChanges` 并点击「确认导入信息 → 应用修改」模态弹窗，完成无头转 PCB 与保存。
+4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 矩形/倒角板框、网络类与差分对；`pcb-flow` 支持矩形板、可选隔离带、4 层内电层（`Inner1/Inner2`）铺铜、缝合过孔、丝印防压焊盘自动摆放、DRC 分类审计与 PNG 截图导出。
+
+---
+
+## 2. 安装与环境配置
+
+### 前置依赖
+- **Node.js `>= 20`**
+- **Python `>= 3.10`**（仅用标准库运行 `pcb-flow` 布局/铺铜计算；运行 `inventory/sync_orders.py` 在线拉取订单时额外需要 `pip install requests`）
+- **可选（自动布线必需）**：**JDK `21+`** 与 `freerouting-2.1.0.jar`（将 jar 放到 `pcb-flow/freerouting-2.1.0.jar` 或设置环境变量 `FREEROUTING_JAR`；若 JDK 21 不在默认 `PATH`，可设置 `FREEROUTING_JAVA`）
+
+### 安装步骤
+
+```bash
+git clone <your-repo-url>
+cd easyeda-all-in-one-mcp
+npm install
+```
+
+### MCP 客户端配置示例（Claude Code / Codex / Antigravity）
+
+```json
+{
+  "mcpServers": {
+    "easyeda-all-in-one": {
+      "command": "node",
+      "args": ["/abs/path/to/easyeda-all-in-one-mcp/src/index.js"],
+      "env": {
+        "EASYEDA_CDP_PORT": "9222",
+        "LCSC_INVENTORY": "/abs/path/to/inventory.json"
+      }
+    }
+  }
+}
+```
+
+> 若通过共享浏览器标签页接入（无需开启 Chrome 9222 调试端口），设置 `EASYEDA_CHROME_TABS_MCP`（以及可选的 `EASYEDA_PROFILE_ID`、`EASYEDA_SHARED_TAB_ID`）即可。未配置 `LCSC_INVENTORY` 时将自动回退加载仓库自带的脱敏样例 [`inventory/inventory.sample.json`](./inventory/inventory.sample.json)。
+
+---
+
+## 3. MCP 工具一览（42 Tools）
+
+| 分类 | 工具名 | 核心能力 |
+|---|---|---|
+| **工程与底层反射** | `project_info`, `project_create`, `open_document`, `eda_call`, `eda_list_api` | 新建/查询工程、切换文档、覆盖 ~700+ 原生 `eda.*` API |
+| **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
+| **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参（不丢 LCSC）、全线段防重叠批量连线、图元重构网表、结构化 DRC、带弹窗自动确认的无头转 PCB |
+| **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting 自动布线、V4.1 内电层铺铜、过孔与丝印 |
+
+---
+
+## 4. 3 个可运行测试案例与预期结果
+
+### 案例 1：离线 MCP 握手与单位归一化库存检核（零浏览器依赖，立即可跑）
+
+```bash
+npm run test:case1
+# 等价命令: node examples/case1-inventory-offline/run.mjs
+```
+
+- **预期输出**：
+  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 42 个工具在线；
+  - `inventory_search("0603 22R")` 命中 `C22356629`、`inventory_search("0402 4.7k")` 命中 `C25900`、`inventory_search("0603 0.1uF")` 命中 `C6119867`；
+  - `inventory_check_bom` 正确标注 3 件拥有 / 1 件缺货，以 `CASE 1 ALL PASSED.`（exit `0`）退出。
+
+### 案例 2：2022 本田奥德赛 RC4 144 脚 STM32H725 4 层车规一体化板（复杂真实工程）
+
+见 [`examples/case2-rc4-red-panda-4layer/README.md`](./examples/case2-rc4-red-panda-4layer/README.md)：
+
+```bash
+node examples/case2-rc4-red-panda-4layer/push_schematic.mjs --build
+node examples/case2-rc4-red-panda-4layer/setup_pcb_4layer.mjs
+```
+
+- **预期输出**：`86` 颗器件自动放置、`320 / 320` 组引脚→网络绑定的零短路验证（`59` 网络、`0` 重叠、`0` DRC error）；无头转入 PCB（`414` 焊盘）后自动建立 `95 × 65 mm` 4 层板框、3 个网络类与 5 对差分对，完成 `overlap = 0` SA 布局及 `Inner1 (GND)` / `Inner2 (+3V3)` 内电层铺铜、缝合过孔与 PNG 出图。
+
+### 案例 3：USB-C 5V + LED 最小板从零出图（评委在线快速端到端验证）
+
+```bash
+npm run test:case3
+# 等价命令: node examples/case3-minimal-usbc-led/run.mjs
+```
+
+- **预期输出**：自动新建工程 `MCP-Demo-USBC-LED-*`，经 `lib_inspect_pinout` 识别 LED 极性并完成 5 器件批量连线、网表校验、`sch_run_drc` `0` error、自动确认 `sch_update_to_pcb`（5 封装全部落入 PCB）及 `30 × 20 mm` 2 层板框保存，以 `CASE 3 ALL PASSED.` 退出。
+
+---
+
+## 5. 目标验收表与多模型验证
+
+详见 [`docs/ACCEPTANCE.md`](./docs/ACCEPTANCE.md) 与 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
+
+| 目标编号 | 验收项 | 当前状态 | 复现与核验途径 |
+|---|---|---|---|
+| G1 | 双通道连接 EasyEDA Pro（CDP + `chrome-tabs`）与空工程安全防崩 | **已完成** | Case 1 / Case 3、`project_info` |
+| G2 | 立创个人订单库存打通与电子参数单位归一化选型 | **已完成** | Case 1（`inventory_search` / `inventory_check_bom` / `inventory_sync`） |
+| G3 | `.elibu` 符号引脚/极性解析与全线段防碰撞批量连线 | **已完成** | `lib_inspect_pinout` + `sch_wire_batch`（Case 2 & Case 3） |
+| G4 | 图元级网表重建、结构化 DRC 与带弹窗自动确认的无头转 PCB | **已完成** | `sch_build_netlist` + `sch_run_drc` + `sch_update_to_pcb` |
+| G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 实测通过；自动布线需 JDK 21+） |
+
+---
+
+## License
+
+[MIT](./LICENSE)
