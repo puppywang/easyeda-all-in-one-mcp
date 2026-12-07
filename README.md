@@ -44,12 +44,12 @@
   - 可选引擎 [fastroute](https://github.com/parisxmas/fastroute)（Rust 移植版，`engine: "fastroute"`，同样按需下载）。用自己的二进制：设置 `FREEROUTING_CLI` / `FASTROUTE`。旧的 Freerouting 2.1.0 jar 与 Java 运行器已移除，`FREEROUTING_JAR` / `FREEROUTING_JAVA` / `JAVA21_HOME` 不再生效（设置了会在结果的 `warnings` 里提示）。
   - 选择引擎：`engine` 参数（`freerouting` | `fastroute`），或 `floorplan.json` 的 `"router"`，或环境变量 `PCB_FLOW_ROUTER`。`optimize: false` 只布线不优化（RC4 约 1 分钟，结果确定），适合快速试布和 `pcb_flow_explore` 排序；`timeoutSec` 是时间预算，到时布线器停下并写出当前最好结果。
   - 平面：`dsn_prep.py` 把 `floorplan.json` 的 `pours` 声明为 DSN 平面，默认 `"dsn_planes": "solid"`（只放铺铜的内层标为电源层，不走信号线），电源/地网络改为「短线 + 过孔进平面」。`"shared"` 只声明平面，`"off"` 恢复旧行为。
-- **可选（使用 `pcb_flow_analyze` 布局反馈时需要）**：free-router 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
+- **可选（使用 `pcb_flow_analyze` 布局反馈时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
 
 ### 安装步骤
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/puppywang/easyeda-all-in-one-mcp.git
 cd easyeda-all-in-one-mcp
 npm install
 ```
