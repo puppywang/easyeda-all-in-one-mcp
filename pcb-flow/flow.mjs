@@ -126,18 +126,33 @@ export function makeFlow({ evalFn, cdpSend }) {
       py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
       const t0 = Date.now();
       const javaBin = findJava21();
-      const p = spawnSync(javaBin, ["-jar", JAR, "-de", w(dir, `${tag}.dsn`), "-do", w(dir, `${tag}.ses`), "-mp", String(passes), "-mt", "1", "--gui.enabled=false"],
-        { encoding: "utf-8", timeout: timeoutSec * 1000, maxBuffer: 256 << 20 });
+      const runner = join(FLOW_DIR, "RunFreerouting.java");
+      const p = spawnSync(javaBin, [
+        "-cp", JAR,
+        runner,
+        w(dir, `${tag}.dsn`),
+        w(dir, `${tag}.ses`),
+        String(passes),
+        "1",
+      ],
+        {
+          encoding: "utf-8",
+          timeout: timeoutSec * 1000,
+          maxBuffer: 256 << 20,
+        });
       const out = (p.stdout || "") + (p.stderr || "");
       writeFileSync(w(dir, `${tag}.log`), out);
       const i = out.lastIndexOf("\n{");
       let st = null;
       if (i >= 0) { try { st = JSON.parse(out.slice(i + 1, out.indexOf("\n}", i) + 2)); } catch {} }
+      const sesPath = w(dir, `${tag}.ses`);
+      const sesTxt = existsSync(sesPath) ? readFileSync(sesPath, "utf-8") : "";
+      const sesVias = sesTxt ? (sesTxt.match(/\(via /g) || []).length : null;
       const res = { tag, routed: p.status === 0 && !p.error, timedOut: !!p.error, seconds: (Date.now() - t0) / 1000,
-        incomplete: st?.connections?.incomplete_count ?? null, vias: st?.vias?.total_count ?? null,
+        incomplete: st?.connections?.incomplete_count ?? null, vias: st?.vias?.total_count ?? null, sesVias,
         clearanceViolations: st?.clearance_violations?.total_count ?? null };
       if (res.routed && doImport) {
-        res.imported = await run("import_ses.js", { ses: readFileSync(w(dir, `${tag}.ses`), "utf-8") });
+        res.imported = await run("import_ses.js", { ses: sesTxt });
         res.widths = await run("set_widths.js", { rules: s.net_rules }); // SES import resets widths to default
       }
       return res;

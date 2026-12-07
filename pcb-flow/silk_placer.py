@@ -26,10 +26,17 @@ def pad_boxes(dsn_path):
                 pts = nums[1:]
                 xs += pts[0::2]; ys += pts[1::2]
         stacks[m.group(1)] = (min(xs), min(ys), max(xs), max(ys), layers)
+    bm = re.search(r"\(boundary\s*\(path\s+\S+\s+[\d.]+\s+([^)]+)\)", t)
+    if bm:
+        nums = [float(v) for v in bm.group(1).split()]
+        ox = (min(nums[0::2]) + max(nums[0::2])) / 2.0
+        oy = (min(nums[1::2]) + max(nums[1::2])) / 2.0
+    else:
+        ox, oy = HALF, HALF
     boxes = []
     for m in re.finditer(r"\(pin (\S+) \S+ ([-\d.]+) ([-\d.]+)\)", t):
         x0, y0, x1, y1, layers = stacks[m.group(1)]
-        px, py = float(m.group(2)) - HALF, float(m.group(3)) - HALF
+        px, py = float(m.group(2)) - ox, float(m.group(3)) - oy
         boxes.append(((px + x0, py + y0, px + x1, py + y1), layers))
     return boxes
 
@@ -44,6 +51,8 @@ def area(a, b):
 
 def main(labels_path, board_path, dsn_path, out_path, spec_path=None):
     spec = json.load(open(spec_path, encoding="utf-8")) if spec_path else {}
+    hx = spec.get("board_half_x", spec.get("board_half", HALF))
+    hy = spec.get("board_half_y", spec.get("board_half", HALF))
     pin_conn = spec.get("silk", {}).get("pin_label_connector")
     labels = json.load(open(labels_path, encoding="utf-8"))["labels"]
     comps = {c["id"]: c for c in json.load(open(board_path, encoding="utf-8"))["comps"]}
@@ -60,7 +69,7 @@ def main(labels_path, board_path, dsn_path, out_path, spec_path=None):
         return b["maxX"] - b["minX"], b["maxY"] - b["minY"]
 
     def free(box, layer, owner=None, allow_body=False):
-        if box[0] < -HALF + EDGE or box[2] > HALF - EDGE or box[1] < -HALF + EDGE or box[3] > HALF - EDGE:
+        if box[0] < -hx + EDGE or box[2] > hx - EDGE or box[1] < -hy + EDGE or box[3] > hy - EDGE:
             return None
         if any(hit(box, p) for p in (top_pads if layer == 3 else bot_pads)):
             return None

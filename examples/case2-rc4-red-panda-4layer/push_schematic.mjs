@@ -425,11 +425,17 @@ async function verifyAndSnapshot(mcp, { info, schPageUuid, pcbUuid, schOnly, bom
   console.log("sch_run_drc:", JSON.stringify({ passed: drcRes.passed, errorCount: drcRes.errorCount, warnCount: drcRes.warnCount }));
   if (!drcRes.passed) throw new Error(`Schematic DRC failed: ${JSON.stringify(drcRes)}`);
 
-  // Zoom & capture full-sheet and detail snapshots
+  // Zoom & capture full-sheet and U1 close-up detail snapshots
   await mcp.callTool("eda_call", { namespace: "dmt_EditorControl", method: "zoomToAllPrimitives", args: [] }).catch(() => {});
   await new Promise((r) => setTimeout(r, 500));
   const fullSnap = await mcp.callTool("pcb_flow_snapshot", { workDir: path.join(DIR, "pcb_work"), name: "sch_readable_full" }, 60000);
   console.log("Snapshot full:", fullSnap.file);
+
+  await mcp.callTool("eda_call", { namespace: "dmt_EditorControl", method: "zoomToRegion", args: [-360, 460, 320, -420] }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 500));
+  const u1Snap = await mcp.callTool("pcb_flow_snapshot", { workDir: path.join(DIR, "pcb_work"), name: "sch_u1_closeup" }, 60000);
+  console.log("Snapshot U1 close-up:", u1Snap.file);
+  await mcp.callTool("eda_call", { namespace: "dmt_EditorControl", method: "zoomToAllPrimitives", args: [] }).catch(() => {});
 
   // Verify PCB1 intact without modifying it when --sch-only / --verify-only
   let pcbSync = "skipped (--sch-only)";
@@ -459,6 +465,7 @@ async function verifyAndSnapshot(mcp, { info, schPageUuid, pcbUuid, schOnly, bom
     drcRes: { passed: drcRes.passed, errorCount: drcRes.errorCount, warnCount: drcRes.warnCount },
     schSave,
     fullSnap: fullSnap.file,
+    u1Snap: u1Snap.file,
     pcbSync,
   }, null, 2), "utf8");
   console.log(`Saved report to ${REPORT_OUT}`);
@@ -536,13 +543,13 @@ async function runBuildAndVerify(mcp, { schOnly, verifyOnly = false }) {
     // Section 2: U1 SMPS VCORE + GND rails & contiguous U1 rails
     { net: "VCORE", axis: "y", coord: 380, pins: ["C2.1", "C3.1", "C4.1", "C5.1", "L1.2"], flag: { type: "Power", at: "start" } },
     { net: "GND", axis: "y", coord: 250, pins: ["C2.2", "C3.2", "C4.2", "C5.2"], flag: { type: "Ground", at: "start" } },
-    { net: "+3V3", axis: "x", coord: -130, pins: ["U1.7", "U1.8"], flag: { type: "Power", at: "end" } },
-    { net: "GND", axis: "x", coord: -130, pins: ["U1.21", "U1.22", "U1.23", "U1.24"], flag: { type: "Ground", at: "start" } },
-    { net: "GND", axis: "x", coord: -130, pins: ["U1.33", "U1.34"], flag: { type: "Ground", at: "end" } },
-    { net: "+3V3_A", axis: "x", coord: -140, pins: ["U1.35", "U1.36"], flag: { type: "Power", at: "start" } },
-    { net: "+3V3", axis: "x", coord: -130, pins: ["U1.70", "U1.71"], flag: { type: "Power", at: "start" } },
+    { net: "+3V3", axis: "x", coord: -150, pins: ["U1.7", "U1.8"], flag: { type: "Power", at: "end", rotation: 270 } },
+    { net: "GND", axis: "x", coord: -130, pins: ["U1.21", "U1.22", "U1.23", "U1.24"], flag: { type: "Ground", at: "end", rotation: 90 } },
+    { net: "GND", axis: "x", coord: -190, pins: ["U1.33", "U1.34"], flag: { type: "Ground", at: "end", rotation: 90 } },
+    { net: "+3V3_A", axis: "x", coord: -120, pins: ["U1.35", "U1.36"], flag: { type: "Power", at: "start", rotation: 270 } },
+    { net: "+3V3", axis: "x", coord: -130, pins: ["U1.70", "U1.71"], flag: { type: "Power", at: "start", rotation: 180 } },
     { net: "+3V3", axis: "x", coord: 130, pins: ["U1.144", "U1.143", "U1.142"], flag: { type: "Power", at: "end" } },
-    { net: "+3V3", axis: "x", coord: 130, pins: ["U1.106", "U1.105"], flag: { type: "Power", at: "end" } },
+    { net: "+3V3", axis: "x", coord: 340, pins: ["U1.106", "U1.105"], flag: { type: "Power", at: "end", rotation: 0 } },
 
     // Section 3: Power Tree backbone rails
     { net: "+12V_RAW", axis: "y", coord: 540, pins: ["D4.1", "D5.2"], flag: { type: "Power", at: "start" } },
@@ -666,8 +673,10 @@ async function runBuildAndVerify(mcp, { schOnly, verifyOnly = false }) {
     return keys;
   };
   for (const w of existWiresRes?.result || []) {
-    const L = w.line || [];
-    for (let i = 0; i + 3 < L.length; i += 2) {
+    const rawL = w.line || [];
+    const L = Array.isArray(rawL[0]) ? rawL.flat() : rawL;
+    const step = L.length % 4 === 0 ? 4 : 2;
+    for (let i = 0; i + 3 < L.length; i += step) {
       for (const k of sampleSegKeys(L[i], L[i + 1], L[i + 2], L[i + 3], false)) {
         occupiedSegPts.set(k, `WIRE:${w.net || "?"}`);
       }

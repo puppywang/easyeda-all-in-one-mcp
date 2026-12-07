@@ -28,10 +28,10 @@
 2. **个人库存协同选型**：直连立创订单同步器（`inventory_sync` / `inventory_search` / `inventory_check_bom`），内置电子参数单位归一化（如 `22R ↔ 22Ω`、`4.7k ↔ 4.7kΩ`、`100nF ↔ 0.1uF`），优先复用手头已有元器件与标注 `SO` 发货盒号。
 3. **原理图防坑与批处理**：
    - `lib_inspect_pinout`：在线解包 `.elibu` 符号 ZIP 并通过二极管三角形图元方向自动识别阴/阳极脚位；
-   - `sch_wire_batch`、`sch_connect_pins` & `sch_draw_section`：支持正交点对点直接连线、共享电源/地轨（自动在 T 型交汇处拆分节点）、分区框标题，以及全线段 5 单位离散 + 引脚精确碰撞预检，兼顾“零短路”与“人类可读的模块化图纸”；
+   - `sch_wire_batch`、`sch_connect_pins` & `sch_draw_section`：支持正交点对点直连、共享电源/地轨（双遍同网去重 + T 型交汇拆分）、显式 `rotation`/`mirror` 与朝左 `NetPort` 自动 `180°` 正字排布、`showWireNet` 控制、步长为 `4` 的合并导线包围盒防重影/邻脚碰撞预检，兼顾“零短路”与“人类可读的模块化图纸”；
    - `sch_build_netlist` & 结构化 `sch_run_drc`：绕过原生返回空的接口，直接由图元重建网表，并返回带 `rule / type / samples` 的 DRC 摘要；
    - `sch_update_to_pcb`：自动触发 `importChanges` 并点击「确认导入信息 → 应用修改」模态弹窗，完成无头转 PCB 与保存。
-4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 矩形/倒角板框、网络类与差分对；`pcb-flow` 支持矩形板、可选隔离带、4 层内电层（`Inner1/Inner2`）铺铜、缝合过孔、丝印防压焊盘自动摆放、DRC 分类审计与 PNG 截图导出。
+4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 倒角板框、网络类、差分对及 V4.1 差分对长度容差激活（`overwriteCurrentRuleConfiguration`）；`pcb-flow` 包含 `apply_place.js` 按位号优先对齐防同封装互换、`dsn_prep.py` 无网络 NPTH/槽孔焊盘安全外扩、`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py`/丝印避让，以及 `RunFreerouting.java` 直接导出最终 0 未布线板的 SES 并修复百万级 DSN 分辨率惩罚系数，支持 4 层内电层铺铜、缝合过孔、严格 DRC 与截图导出。
 
 ---
 
@@ -106,7 +106,7 @@ node examples/case2-rc4-red-panda-4layer/push_schematic.mjs --build
 node examples/case2-rc4-red-panda-4layer/setup_pcb_4layer.mjs
 ```
 
-- **预期输出**：`86` 颗器件按 6 大功能分区框架摆放，通过 `sch_connect_pins` 与 `sch_draw_section` 完成同区直连/共享电源地轨与 `J1 ↔ J2` 直通排线（网络标签由 `320` 精简至 `153`，202 脚直接线缆连通），`320 / 320` 引脚→网络绑定零短路验证（`59` 网络、`0` 重叠、`0` DRC error）；PCB（`414` 焊盘）自动建立 `95 × 65 mm` 4 层板框、3 个网络类与 5 对差分对，完成 `overlap = 0` SA 布局、4 层全网布通（`1472` 条走线 / `3666.2 mm` / `228` 个过孔）、`Inner1 (GND)` / `Inner2 (+3V3)` 内电层铺铜、缝合过孔与 PNG 出图保存。
+- **预期输出**：`86` 颗器件按 6 大功能分区框架摆放，通过 `sch_connect_pins` 与 `sch_draw_section` 完成同区直连/共享电源地轨与 `J1 ↔ J2` 直通排线（网络标签由 `320` 精简至 `153`，朝左 `NetPort` 自动正字旋转、零导线重复标号/碰撞），`320 / 320` 引脚→网络绑定零短路验证（`59` 网络、`0` 重叠、`0` DRC error）；PCB 自动建立 `95 × 65 mm` 4 层板框、3 个网络类与 5 对差分对（差分等长容差激活为 `120 mm`），`RunFreerouting.java` 在 **59.1 s** 内完成 4 层 100% 自动布线（`incomplete: 0`、`1301` 条走线 / `4069.1 mm` / `126` 个过孔含 `12` 个缝合过孔），`Inner1 (GND)` / `Inner2 (+3V3)` 铺铜填充 `2/2`，**严格 DRC 返回 `0` 报错（Clearance / Connection / Netlist / Differential Pair 全 `0`）**并保存。
 
 ### 案例 3：USB-C 5V + LED 最小板从零出图（评委在线快速端到端验证）
 
@@ -129,7 +129,7 @@ npm run test:case3
 | G2 | 立创个人订单库存打通与电子参数单位归一化选型 | **已完成** | Case 1（`inventory_search` / `inventory_check_bom` / `inventory_sync`） |
 | G3 | `.elibu` 符号引脚/极性解析与全线段防碰撞批量连线 | **已完成** | `lib_inspect_pinout` + `sch_wire_batch`（Case 2 & Case 3） |
 | G4 | 图元级网表重建、结构化 DRC 与带弹窗自动确认的无头转 PCB | **已完成** | `sch_build_netlist` + `sch_run_drc` + `sch_update_to_pcb` |
-| G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 完成 4 层全网布线、`Inner1/Inner2` 铺铜与保存；支持免 Java 原生引擎及 JDK 21+ 自动发现） |
+| G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 经 `RunFreerouting.java` 59.1 s 完成 4 层全网布线、`Inner1/Inner2` 铺铜、严格 DRC `0` 错误并保存；同时支持免 Java 原生引擎备选） |
 
 ---
 

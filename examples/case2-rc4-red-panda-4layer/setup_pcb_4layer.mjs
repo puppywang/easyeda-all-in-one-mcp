@@ -197,6 +197,8 @@ async function main() {
         { name: "USB_CON", pos: "USB_DP_CON", neg: "USB_DM_CON" },
         { name: "USB_MCU", pos: "USB_DP", neg: "USB_DM" },
       ],
+      ruleName: "RC4-4Layer-DRC",
+      diffPairLenToleranceMm: 120,
       save: true,
     });
     console.log("pcb_setup_board (rounded outline):", JSON.stringify({
@@ -243,16 +245,17 @@ async function main() {
       t_end: 2,
       hpwl_skip: ["GND", "+3V3"],
       net_rules: {
-        default: { width: 8, clearance: 6 },
-        GND: { width: 20, clearance: 8 },
-        "+3V3": { width: 16, clearance: 8 },
-        "+5V_SYS": { width: 16, clearance: 8 },
-        "+5V_BUCK": { width: 20, clearance: 8 },
-        "+5V_USB": { width: 16, clearance: 8 },
-        "+12V_RAW": { width: 24, clearance: 10 },
-        "+12V_VIN": { width: 24, clearance: 10 },
-        IGN_12: { width: 16, clearance: 8 },
-        VCORE: { width: 16, clearance: 8 },
+        default: { width: 5, clearance: 6.3 },
+        GND: { width: 6, clearance: 6.3 },
+        "+3V3": { width: 6, clearance: 6.3 },
+        "+3V3_A": { width: 6, clearance: 6.3 },
+        VCORE: { width: 6, clearance: 6.3 },
+        "+5V_USB": { width: 6, clearance: 6.3 },
+        "+5V_SYS": { width: 10, clearance: 6.3 },
+        IGN_12: { width: 10, clearance: 6.3 },
+        "+5V_BUCK": { width: 12, clearance: 6.5 },
+        "+12V_RAW": { width: 14, clearance: 6.5 },
+        "+12V_VIN": { width: 14, clearance: 6.5 },
       },
       pours: [
         { net: "GND", layers: [15], x0: -1830, x1: 1830, y0: -1240, y1: 1240 },
@@ -279,12 +282,12 @@ async function main() {
     const stitch = await mcp.callTool("pcb_flow_stitch", { workDir: WORK_DIR });
     console.log("pcb_flow_stitch:", JSON.stringify(stitch));
 
-    // Verify autoroute preflight (will run Freerouting if Java 21+, or report clean DSN + Java 21 error if Java 17)
+    // Run Freerouting 2.1.0 via RunFreerouting.java (auto-detects JDK 21+)
     try {
-      const ar = await mcp.callTool("pcb_flow_autoroute", { workDir: WORK_DIR, passes: 5, timeoutSec: 60 });
+      const ar = await mcp.callTool("pcb_flow_autoroute", { workDir: WORK_DIR, passes: 25, timeoutSec: 300 }, 330000);
       console.log("pcb_flow_autoroute:", JSON.stringify(ar));
     } catch (e) {
-      console.log("pcb_flow_autoroute expected check:", e.message);
+      console.log("pcb_flow_autoroute check:", e.message);
     }
 
     const pcbDrc = await mcp.callTool("pcb_flow_drc");

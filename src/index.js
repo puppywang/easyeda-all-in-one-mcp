@@ -441,7 +441,7 @@ server.registerTool("lib_search", { title: "Search device library", description:
 // Schematic: components
 server.registerTool(
   "sch_place_component",
-  { title: "Place a component on the schematic", description: "Resolve device by LCSC id, place at (x,y), set designator. For multi-part symbols pass subPartName (e.g. 'MCU.1'). Returns {primitiveId, designator}.",
+  { title: "Place a component on the schematic", description: "Resolve device by LCSC id, place at (x,y), set designator. For multi-part symbols pass subPartName (e.g. 'FT4232HL-Reel.4'). Returns {primitiveId, designator}.",
     inputSchema: { lcsc: z.string(), x: z.number(), y: z.number(), designator: z.string().optional(), subPartName: z.string().optional(), rotation: z.number().optional() } },
   async ({ lcsc, x, y, designator, subPartName, rotation }) => {
     const src = `async () => { const r=window._EXTAPI_ROOT_; try {
@@ -491,7 +491,7 @@ server.registerTool("sch_nc_audit", { title: "Audit no-connect (NC) marks", desc
       const withNC={}; let total=0;
       for(const c of parts){ const pins=await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId);
         const nc=(Array.isArray(pins)?pins:[]).filter(p=>p.noConnected).map(p=>(p.pinNumber??p.number));
-        if(nc.length){ const key=c.subPartName ? c.designator+'('+c.subPartName+')' : c.designator; withNC[key]=nc; total+=nc.length; }
+        if(nc.length){ const key=c.designator+(c.designator==='U1'?(c.subPartName||'').replace('FT4232HL-Reel',''):''); withNC[key]=nc; total+=nc.length; }
       }
       return {__ok:true,result:{ncPinCount: total, ncByComponent: withNC}};
     } catch(e){ return {__error:e.name+": "+e.message}; } }`;
@@ -512,13 +512,13 @@ server.registerTool("sch_create_wire", { title: "Create a wire", description: "s
   inputSchema: { line: z.array(z.number()), net: z.string().optional() } },
   async ({ line, net }) => text(unwrap(await edaCall("sch_PrimitiveWire", "create", net ? [line, net] : [line]))));
 
-server.registerTool("sch_create_net_flag", { title: "Create a net flag (power/ground)", description: "createNetFlag(type, net, x, y). type: 'Ground' | 'Power' | 'AnalogGround' | 'ProtectGround'. Same-named flags merge into one net globally. Place at a pin/wire endpoint to bond.",
-  inputSchema: { type: z.enum(["Ground", "Power", "AnalogGround", "ProtectGround"]), net: z.string(), x: z.number(), y: z.number() } },
-  async ({ type, net, x, y }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetFlag", [type, net, x, y]))));
+server.registerTool("sch_create_net_flag", { title: "Create a net flag (power/ground)", description: "createNetFlag(type, net, x, y, rotation?, mirror?). type: 'Ground' | 'Power' | 'AnalogGround' | 'ProtectGround'. Same-named flags merge into one net globally. Place at a pin/wire endpoint to bond.",
+  inputSchema: { type: z.enum(["Ground", "Power", "AnalogGround", "ProtectGround"]), net: z.string(), x: z.number(), y: z.number(), rotation: z.number().optional(), mirror: z.boolean().optional() } },
+  async ({ type, net, x, y, rotation = 0, mirror = false }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetFlag", [type, net, x, y, rotation, mirror]))));
 
-server.registerTool("sch_create_net_port", { title: "Create a net port (named signal)", description: "createNetPort(direction, net, x, y). direction: 'BI'|'IN'|'OUT'. Same-named ports merge into one net globally. Place at a pin/wire endpoint to bond.",
-  inputSchema: { direction: z.enum(["BI", "IN", "OUT"]), net: z.string(), x: z.number(), y: z.number() } },
-  async ({ direction, net, x, y }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetPort", [direction, net, x, y]))));
+server.registerTool("sch_create_net_port", { title: "Create a net port (named signal)", description: "createNetPort(direction, net, x, y, rotation?, mirror?). direction: 'BI'|'IN'|'OUT'. Use rotation=180 for leftward stubs so the flag/label extends left cleanly. Place at a pin/wire endpoint to bond.",
+  inputSchema: { direction: z.enum(["BI", "IN", "OUT"]), net: z.string(), x: z.number(), y: z.number(), rotation: z.number().optional(), mirror: z.boolean().optional() } },
+  async ({ direction, net, x, y, rotation = 0, mirror = false }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetPort", [direction, net, x, y, rotation, mirror]))));
 
 server.registerTool("sch_delete", { title: "Delete a schematic primitive", description: "Delete by primitiveId. kind: 'component' (default), 'wire', 'rectangle', or 'text'.",
   inputSchema: { primitiveId: z.string(), kind: z.enum(["component", "wire", "rectangle", "text"]).optional() } },
@@ -537,8 +537,8 @@ server.registerTool("sch_save", {
 });
 
 server.registerTool("sch_wire_batch", {
-  title: "Batch create wires + net flags/ports with segment overlap guard",
-  description: "Validate all wire segments [px,py -> ex,ey] have zero distinct-net intersections/overlaps, then create all wires and Ground/Power/BI-port attachments in one in-page batch (much faster than sequential calls).",
+  title: "Batch create wires + net flags/ports with orientation & 2D overlap guard",
+  description: "Validate wire segments have zero distinct-net intersections, auto-orient leftward ports (rotation=180) and flags, suppress duplicate wire net text by default (showWireNet=false), and avoid 2D bounding-box collisions with nearby pins, wires, and other labels.",
   inputSchema: {
     items: z.array(z.object({
       px: z.number(),
@@ -547,53 +547,271 @@ server.registerTool("sch_wire_batch", {
       ey: z.number(),
       net: z.string(),
       kind: z.enum(["ground", "power", "port"]).optional(),
+      rotation: z.number().optional(),
+      mirror: z.boolean().optional(),
+      showWireNet: z.boolean().optional(),
     })),
+    showWireNet: z.boolean().optional(),
+    avoidOverlaps: z.boolean().optional(),
   },
-}, async ({ items }) => {
-  const round = (v) => Math.round(v * 100) / 100;
-  const ptKey = (x, y) => `${round(x)},${round(y)}`;
-  const segPts = new Map();
-  const conflicts = [];
-  for (let idx = 0; idx < items.length; idx++) {
-    const it = items[idx];
-    const steps = Math.max(1, Math.round(Math.hypot(it.ex - it.px, it.ey - it.py) / 5));
-    for (let s = 0; s <= steps; s++) {
-      const sx = it.px + ((it.ex - it.px) * s) / steps;
-      const sy = it.py + ((it.ey - it.py) * s) / steps;
-      const k = ptKey(sx, sy);
-      if (!segPts.has(k)) segPts.set(k, { net: it.net, idx });
-      else {
-        const prev = segPts.get(k);
-        if (prev.net !== it.net) {
-          conflicts.push({ coord: k, a: { idx: prev.idx, net: prev.net }, b: { idx, net: it.net } });
-          if (conflicts.length >= 10) break;
-        }
-      }
-    }
-    if (conflicts.length >= 10) break;
-  }
-  if (conflicts.length > 0) {
-    throw new Error(`Segment collision between distinct nets: ${JSON.stringify(conflicts)}`);
-  }
+}, async ({ items, showWireNet = false, avoidOverlaps = true }) => {
   const normalized = items.map(it => ({
     ...it,
     kind: it.kind || (it.net === "GND" ? "ground" : (/^[+-]\d|^VCORE$|^VBUS|^VDD|^VCC|^IGN_/.test(it.net) ? "power" : "port")),
+    showWireNet: it.showWireNet ?? showWireNet,
   }));
   const src = `async () => {
     const r = window._EXTAPI_ROOT_;
     if (!r) return { __error: "no _EXTAPI_ROOT_" };
-    const items = ${JSON.stringify(normalized)};
+    const rawItems = ${JSON.stringify(normalized)};
+    const avoidOverlaps = ${JSON.stringify(avoidOverlaps)};
+    const round = (v) => Math.round(v * 100) / 100;
+    const ptKey = (x, y) => round(x) + "," + round(y);
+
+    const boxesOverlap = (a, b) => a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
+    const symbolBox = (kind, net, ex, ey, rot) => {
+      const labelW = Math.max(36, net.length * 10 + 18);
+      if (kind === "port") {
+        if (rot === 180) return { x1: ex - labelW - 14, x2: ex - 2, y1: ey - 8, y2: ey + 8, net };
+        if (rot === 90) return { x1: ex - 8, x2: ex + 8, y1: ey + 2, y2: ey + labelW + 14, net };
+        if (rot === 270) return { x1: ex - 8, x2: ex + 8, y1: ey - labelW - 14, y2: ey - 2, net };
+        return { x1: ex + 2, x2: ex + labelW + 14, y1: ey - 8, y2: ey + 8, net };
+      }
+      const hw = kind === "ground" ? 14 : Math.max(16, net.length * 3.8 + 4);
+      if (kind === "ground") {
+        // Default rot=0 puts pin at top and plates+GND text hanging DOWN (-42..0)
+        if (rot === 180) return { x1: ex - hw, x2: ex + hw, y1: ey + 2, y2: ey + 42, net };
+        if (rot === 90) return { x1: ex - 42, x2: ex - 2, y1: ey - hw, y2: ey + hw, net };
+        if (rot === 270) return { x1: ex + 2, x2: ex + 42, y1: ey - hw, y2: ey + hw, net };
+        return { x1: ex - hw, x2: ex + hw, y1: ey - 42, y2: ey - 2, net };
+      }
+      // Power flag: rot=0 extends UP (0..+36), CW rotation gives 90=RIGHT, 180=DOWN, 270=LEFT
+      if (rot === 180) return { x1: ex - hw, x2: ex + hw, y1: ey - 36, y2: ey - 2, net };
+      if (rot === 90) return { x1: ex + 2, x2: ex + 38, y1: ey - hw, y2: ey + hw, net };
+      if (rot === 270) return { x1: ex - 38, x2: ex - 2, y1: ey - hw, y2: ey + hw, net };
+      return { x1: ex - hw, x2: ex + hw, y1: ey + 2, y2: ey + 36, net };
+    };
+
+    // Seed occupancy from existing canvas pins, component footprints, and existing wires
+    const segPts = new Map();
+    const occupiedBoxes = [];
+    const wireBoxes = [];
+    const pinBoxes = [];
+    const existingComps = await r.sch_PrimitiveComponent.getAll().catch(() => []);
+    for (const c of existingComps) {
+      const ctype = c.getState_ComponentType?.() || "";
+      const cid = c.getState_PrimitiveId?.();
+      if (!cid) continue;
+      if (ctype === "netport" || ctype === "netflag") {
+        const cx = round(c.getState_X?.() ?? 0), cy = round(c.getState_Y?.() ?? 0);
+        const rot = ((c.getState_Rotation?.() ?? 0) % 360 + 360) % 360;
+        const cnet = c.getState_Net?.() || "";
+        const isGnd = ctype === "netflag" && (cnet === "GND" || /gnd|ground/i.test(c.getState_Component?.()?.name || ""));
+        occupiedBoxes.push(symbolBox(ctype === "netport" ? "port" : (isGnd ? "ground" : "power"), cnet, cx, cy, rot));
+        continue;
+      }
+      const pins = await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(cid).catch(() => []);
+      if (pins.length) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const p of pins) {
+          minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+          minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+          pinBoxes.push({ x1: p.x - 10, x2: p.x + 10, y1: p.y - 7, y2: p.y + 7, x: p.x, y: p.y });
+        }
+        // Approximate symbol body box slightly inset inside outer pin tips
+        if (pins.length >= 2) {
+          occupiedBoxes.push({ x1: minX + 12, x2: maxX - 12, y1: minY + 4, y2: maxY - 4, net: "__COMP__" });
+        }
+      }
+    }
+    const existingWires = await r.sch_PrimitiveWire.getAll().catch(() => []);
+    for (const w of existingWires) {
+      const rawLine = w.getState_Line?.();
+      const line = Array.isArray(rawLine) && Array.isArray(rawLine[0]) ? rawLine.flat() : rawLine;
+      const wnet = w.getState_Net?.() || "__EXISTING__";
+      if (!Array.isArray(line)) continue;
+      const step = line.length % 4 === 0 ? 4 : 2;
+      for (let i = 0; i + 3 < line.length; i += step) {
+        const [x1, y1, x2, y2] = [line[i], line[i + 1], line[i + 2], line[i + 3]];
+        wireBoxes.push({ x1: Math.min(x1, x2) - 2, x2: Math.max(x1, x2) + 2, y1: Math.min(y1, y2) - 2, y2: Math.max(y1, y2) + 2, net: wnet });
+        const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
+        for (let s = 0; s <= steps; s++) {
+          const k = ptKey(x1 + ((x2 - x1) * s) / steps, y1 + ((y2 - y1) * s) / steps);
+          if (!segPts.has(k)) segPts.set(k, wnet);
+        }
+      }
+    }
+
+    const wireElectricalOk = (poly, net, pinPt, itemIdx = -1, checkFuture = false) => {
+      for (let i = 0; i + 1 < poly.length; i++) {
+        const [x1, y1] = poly[i], [x2, y2] = poly[i + 1];
+        const wBox = { x1: Math.min(x1, x2) - 2, x2: Math.max(x1, x2) + 2, y1: Math.min(y1, y2) - 2, y2: Math.max(y1, y2) + 2 };
+        for (const wb of wireBoxes) {
+          if (wb.net !== net && boxesOverlap(wBox, wb)) return false;
+        }
+        if (checkFuture) {
+          for (const fw of futureWireBoxes) {
+            if (!fw.done && fw.idx !== itemIdx && boxesOverlap(wBox, fw)) return false;
+          }
+        }
+        const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
+        for (let s = 0; s <= steps; s++) {
+          const sx = round(x1 + ((x2 - x1) * s) / steps);
+          const sy = round(y1 + ((y2 - y1) * s) / steps);
+          // Do not run across other pins
+          if (!(Math.abs(sx - pinPt[0]) < 1 && Math.abs(sy - pinPt[1]) < 1)) {
+            for (const pb of pinBoxes) {
+              if (Math.abs(pb.x - pinPt[0]) < 0.5 && Math.abs(pb.y - pinPt[1]) < 0.5) continue;
+              if (sx >= pb.x - 4 && sx <= pb.x + 4 && sy >= pb.y - 4 && sy <= pb.y + 4) return false;
+            }
+          }
+          const k = ptKey(sx, sy);
+          const owner = segPts.get(k);
+          if (owner && owner !== net) return false;
+        }
+      }
+      return true;
+    };
+
+    const wireVisualOk = (poly) => {
+      for (let i = 0; i + 1 < poly.length; i++) {
+        const [x1, y1] = poly[i], [x2, y2] = poly[i + 1];
+        const wBox = { x1: Math.min(x1, x2) - 2, x2: Math.max(x1, x2) + 2, y1: Math.min(y1, y2) - 2, y2: Math.max(y1, y2) + 2 };
+        for (const ob of occupiedBoxes) {
+          if (ob.net === "__COMP__") continue;
+          if (boxesOverlap(wBox, ob)) return false;
+        }
+      }
+      return true;
+    };
+
+    const recordPoly = (poly, net) => {
+      for (let i = 0; i + 1 < poly.length; i++) {
+        const [x1, y1] = poly[i], [x2, y2] = poly[i + 1];
+        wireBoxes.push({ x1: Math.min(x1, x2) - 2, x2: Math.max(x1, x2) + 2, y1: Math.min(y1, y2) - 2, y2: Math.max(y1, y2) + 2, net });
+        const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
+        for (let s = 0; s <= steps; s++) {
+          const k = ptKey(x1 + ((x2 - x1) * s) / steps, y1 + ((y2 - y1) * s) / steps);
+          if (!segPts.has(k)) segPts.set(k, net);
+        }
+      }
+    };
+
+    // Reserve future item stub corridors so earlier tall Ground/Power flags do not drop over later sibling wires
+    const futureWireBoxes = rawItems.map((it, idx) => ({
+      idx,
+      x1: Math.min(it.px, it.ex) - 2,
+      x2: Math.max(it.px, it.ex) + 2,
+      y1: Math.min(it.py, it.ey) - 2,
+      y2: Math.max(it.py, it.ey) + 2,
+    }));
+
+    const boxFree = (box, pinPt, itemIdx) => {
+      for (const pb of pinBoxes) {
+        if (Math.abs(pb.x - pinPt[0]) < 0.5 && Math.abs(pb.y - pinPt[1]) < 0.5) continue;
+        if (boxesOverlap(box, pb)) return false;
+      }
+      for (const ob of occupiedBoxes) {
+        if (boxesOverlap(box, ob)) return false;
+      }
+      for (const wb of wireBoxes) {
+        if (boxesOverlap(box, wb)) return false;
+      }
+      for (const fw of futureWireBoxes) {
+        if (!fw.done && fw.idx !== itemIdx && boxesOverlap(box, fw)) return false;
+      }
+      return true;
+    };
+
+    const inferDefaultRot = (it, dx, dy) => {
+      if (typeof it.rotation === "number") return it.rotation;
+      if (it.kind === "port") {
+        if (Math.abs(dx) >= Math.abs(dy)) return dx < 0 ? 180 : 0;
+        return dy >= 0 ? 90 : 270;
+      }
+      if (it.kind === "ground") return dy > Math.abs(dx) ? 180 : 0;
+      // power
+      return -dy > Math.abs(dx) ? 180 : 0;
+    };
+
     const errors = [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
+    let adjustedCount = 0;
+    const batchStart = occupiedBoxes.length;
+    // Place compact signal ports first so tall power/ground flags cleanly step past them
+    const order = rawItems.map((it, idx) => ({ it, idx }))
+      .sort((a, b) => (a.it.kind === "port" ? 0 : 1) - (b.it.kind === "port" ? 0 : 1));
+    for (const { it, idx: i } of order) {
+      const dx = it.ex - it.px, dy = it.ey - it.py;
+      const dirX = dx === 0 ? 0 : (dx > 0 ? 1 : -1);
+      const baseRot = inferDefaultRot(it, dx, dy);
+      const sideRot = dirX !== 0 ? [it.kind === "power" ? (dirX < 0 ? 270 : 90) : (dirX < 0 ? 90 : 270)] : [];
+      const rotCands = typeof it.rotation === "number"
+        ? [it.rotation]
+        : (it.kind === "port" ? [baseRot] : [baseRot, (baseRot + 180) % 360, ...sideRot]);
+
+      let chosen = null;
+      const basePoly = [[it.px, it.py], [it.ex, it.ey]];
+      if (!avoidOverlaps) {
+        if (!wireElectricalOk(basePoly, it.net, [it.px, it.py])) {
+          errors.push({ idx: i, net: it.net, error: "Segment collision" });
+          continue;
+        }
+        chosen = { poly: basePoly, ex: it.ex, ey: it.ey, rot: baseRot, box: symbolBox(it.kind, it.net, it.ex, it.ey, baseRot) };
+      } else {
+        // Phase 1: try all straight horizontal extensions (dyJog=0) before any vertical jog
+        // Phase 2: only if needed, allow vertical jogs guarded against future sibling corridors
+        const attempts = [];
+        for (const ext of (dirX !== 0 ? [0, 40, 80, 120, 160, 200, 240, 280] : [0])) attempts.push([ext, 0]);
+        if (dirX !== 0) {
+          for (const dyJog of [20, -20, 40, -40]) {
+            for (const ext of [40, 80, 120, 160, 200, 240]) attempts.push([ext, dyJog]);
+          }
+        }
+        outer:
+        for (const [ext, dyJog] of attempts) {
+          const candX = round(it.ex + dirX * ext);
+          const candY = round(it.ey + dyJog);
+          const midX = Math.round((it.px + dx * 0.5 + (ext > 0 ? dirX * 20 : 0)) / 5) * 5;
+          const poly = dyJog === 0
+            ? [[it.px, it.py], [candX, candY]]
+            : [[it.px, it.py], [midX, it.py], [midX, candY], [candX, candY]];
+          if (!wireElectricalOk(poly, it.net, [it.px, it.py], i, dyJog !== 0) || !wireVisualOk(poly)) continue;
+          for (const rot of rotCands) {
+            const box = symbolBox(it.kind, it.net, candX, candY, rot);
+            if (boxFree(box, [it.px, it.py], i)) {
+              chosen = { poly, ex: candX, ey: candY, rot, box };
+              if (ext > 0 || dyJog !== 0 || rot !== baseRot) adjustedCount++;
+              break outer;
+            }
+          }
+        }
+        // Fallback: keep baseline orientation as long as wire is electrically valid
+        if (!chosen) {
+          if (!wireElectricalOk(basePoly, it.net, [it.px, it.py])) {
+            errors.push({ idx: i, net: it.net, error: "Segment collision between distinct nets" });
+            continue;
+          }
+          chosen = { poly: basePoly, ex: it.ex, ey: it.ey, rot: baseRot, box: symbolBox(it.kind, it.net, it.ex, it.ey, baseRot) };
+        }
+      }
+
       try {
-        await r.sch_PrimitiveWire.create([it.px, it.py, it.ex, it.ey], it.net);
-        if (it.kind === "ground") await r.sch_PrimitiveComponent.createNetFlag("Ground", it.net, it.ex, it.ey);
-        else if (it.kind === "power") await r.sch_PrimitiveComponent.createNetFlag("Power", it.net, it.ex, it.ey);
-        else await r.sch_PrimitiveComponent.createNetPort("BI", it.net, it.ex, it.ey);
+        for (let k = 0; k + 1 < chosen.poly.length; k++) {
+          const [x1, y1] = chosen.poly[k], [x2, y2] = chosen.poly[k + 1];
+          if (Math.hypot(x2 - x1, y2 - y1) < 1e-6) continue;
+          if (it.showWireNet) await r.sch_PrimitiveWire.create([x1, y1, x2, y2], it.net);
+          else await r.sch_PrimitiveWire.create([x1, y1, x2, y2]);
+        }
+        recordPoly(chosen.poly, it.net);
+        occupiedBoxes.push(chosen.box);
+        if (futureWireBoxes[i]) futureWireBoxes[i].done = true;
+        const mirror = Boolean(it.mirror);
+        if (it.kind === "ground") await r.sch_PrimitiveComponent.createNetFlag("Ground", it.net, chosen.ex, chosen.ey, chosen.rot, mirror);
+        else if (it.kind === "power") await r.sch_PrimitiveComponent.createNetFlag("Power", it.net, chosen.ex, chosen.ey, chosen.rot, mirror);
+        else await r.sch_PrimitiveComponent.createNetPort("BI", it.net, chosen.ex, chosen.ey, chosen.rot, mirror);
       } catch (e) { errors.push({ idx: i, net: it.net, error: e?.message || String(e) }); }
     }
-    return { __ok: true, result: { created: items.length - errors.length, errors } };
+    return { __ok: true, result: { created: rawItems.length - errors.length, adjustedCount, placedBoxes: occupiedBoxes.length - batchStart, errors } };
   }`;
   return text(unwrap(await cdpEval(src, "sch")));
 });
@@ -620,11 +838,15 @@ server.registerTool("sch_connect_pins", {
         type: z.enum(["Ground", "Power", "Port"]),
         direction: z.enum(["BI", "IN", "OUT"]).optional(),
         at: z.union([z.enum(["start", "end"]), z.number()]).optional(),
+        rotation: z.number().optional(),
+        mirror: z.boolean().optional(),
       }).optional(),
+      showWireNet: z.boolean().optional(),
     })).optional(),
     clearExistingWires: z.boolean().optional(),
+    showWireNet: z.boolean().optional(),
   },
-}, async ({ connections = [], rails = [], clearExistingWires = false }) => {
+}, async ({ connections = [], rails = [], clearExistingWires = false, showWireNet = false }) => {
   const src = `async () => {
     const r = window._EXTAPI_ROOT_;
     if (!r) return { __error: "no _EXTAPI_ROOT_" };
@@ -638,8 +860,8 @@ server.registerTool("sch_connect_pins", {
     const pinMap = new Map();
     const round = (v) => Math.round(v * 100) / 100;
     const ptKey = (x, y) => round(x) + "," + round(y);
-    const vertexNets = new Map();
-    const interiorPts = new Map();
+    const vertexNets = new Map(); // coordKey -> Set(netOrPin)
+    const interiorPts = new Map(); // coordKey -> { net, dir: 'H'|'V' }
     const addVertex = (k, tag) => {
       if (!vertexNets.has(k)) vertexNets.set(k, new Set());
       vertexNets.get(k).add(tag);
@@ -681,6 +903,7 @@ server.registerTool("sch_connect_pins", {
       for (let i = 0; i + 3 < L.length; i += 2) registerSeg(L[i], L[i + 1], L[i + 2], L[i + 3], wnet);
     }
 
+    // Bind explicit pin ownership from rails & connections so endpoint pins don't block their own net
     const pinOwner = new Map();
     for (const rail of ${JSON.stringify(rails)}) {
       for (const rp of rail.pins) pinOwner.set(rp, rail.net);
@@ -700,6 +923,7 @@ server.registerTool("sch_connect_pins", {
       for (let i = 0; i + 1 < pts.length; i++) {
         const [x1, y1] = pts[i], [x2, y2] = pts[i + 1];
         if (Math.hypot(x2 - x1, y2 - y1) < 1e-6) continue;
+        // Exact check against every component pin so fractional segment lengths can never step over a pin
         for (const [rp, pObj] of pinMap.entries()) {
           if (!pointOnSeg(pObj.x, pObj.y, x1, y1, x2, y2)) continue;
           const isStartPin = Math.abs(pObj.x - pts[0][0]) < 0.1 && Math.abs(pObj.y - pts[0][1]) < 0.1;
@@ -729,8 +953,8 @@ server.registerTool("sch_connect_pins", {
           if (imap) {
             for (const [onet, oax] of imap.entries()) {
               if (onet === net) continue;
-              if (isVertex) return false;
-              if (!allowPerpCross || oax.includes(ax)) return false;
+              if (isVertex) return false; // never end a wire onto another net's segment
+              if (!allowPerpCross || oax.includes(ax)) return false; // never run collinearly over another net
             }
           }
         }
@@ -754,22 +978,24 @@ server.registerTool("sch_connect_pins", {
       return clean;
     };
 
-    const emitPoly = async (pts, net) => {
+    const plannedSegs = [];
+    const flaggedPts = new Set();
+    const plannedFlags = [];
+    const stagePoly = (pts, net, isRail, wantNetLabel) => {
       const clean = simplifyPoly(pts);
-      let count = 0;
       for (let i = 0; i + 1 < clean.length; i++) {
         const [x1, y1] = clean[i], [x2, y2] = clean[i + 1];
-        if (Math.hypot(x2 - x1, y2 - y1) < 1e-6) continue;
-        await r.sch_PrimitiveWire.create([x1, y1, x2, y2], net);
+        const len = Math.hypot(x2 - x1, y2 - y1);
+        if (len < 1e-6) continue;
+        plannedSegs.push({ net, x1, y1, x2, y2, len, isRail, wantNetLabel });
         registerSeg(x1, y1, x2, y2, net);
-        count++;
       }
-      return count;
     };
 
-    let createdWires = 0, createdFlags = 0, createdPorts = 0;
     const errors = [];
+    const globalShowWireNet = ${JSON.stringify(showWireNet)};
 
+    // 1. Plan rails
     for (const rail of ${JSON.stringify(rails)}) {
       const coordsOnAxis = [...(rail.spanExtra || [])];
       const railSegs = [];
@@ -786,35 +1012,35 @@ server.registerTool("sch_connect_pins", {
       if (coordsOnAxis.length > 0) {
         const sortedPts = [...new Set(coordsOnAxis.map(round))].sort((a, b) => a - b);
         const minC = sortedPts[0], maxC = sortedPts[sortedPts.length - 1];
+        // Split the rail backbone at every T-junction attachment point so EasyEDA and sch_build_netlist share explicit vertices
         for (let k = 0; k + 1 < sortedPts.length; k++) {
           if (sortedPts[k + 1] - sortedPts[k] < 1e-6) continue;
           const b0 = rail.axis === "y" ? [sortedPts[k], rail.coord] : [rail.coord, sortedPts[k]];
           const b1 = rail.axis === "y" ? [sortedPts[k + 1], rail.coord] : [rail.coord, sortedPts[k + 1]];
           railSegs.push([b0, b1]);
         }
+        const railShowNet = rail.showWireNet ?? !rail.flag;
         for (const poly of railSegs) {
           if (!canPlacePoly(poly, rail.net, true)) {
             errors.push({ kind: "rail", net: rail.net, poly, error: "Rail segment collides with existing net/pin" });
             continue;
           }
-          createdWires += await emitPoly(poly, rail.net);
+          stagePoly(poly, rail.net, true, railShowNet);
         }
         if (rail.flag) {
           const atVal = rail.flag.at === "start" ? minC : (typeof rail.flag.at === "number" ? rail.flag.at : maxC);
           const fx = rail.axis === "y" ? atVal : rail.coord;
           const fy = rail.axis === "y" ? rail.coord : atVal;
-          if (rail.flag.type === "Port") {
-            await r.sch_PrimitiveComponent.createNetPort(rail.flag.direction || "BI", rail.net, fx, fy);
-            createdPorts++;
-          } else {
-            await r.sch_PrimitiveComponent.createNetFlag(rail.flag.type, rail.net, fx, fy);
-            createdFlags++;
-          }
+          const frot = rail.flag.rotation ?? 0;
+          const fmir = rail.flag.mirror ?? false;
+          plannedFlags.push({ flag: rail.flag, net: rail.net, fx, fy, frot, fmir });
+          flaggedPts.add(rail.net + "@" + ptKey(fx, fy));
           addVertex(ptKey(fx, fy), rail.net);
         }
       }
     }
 
+    // 2. Plan direct point-to-point connections
     for (const conn of ${JSON.stringify(connections)}) {
       const p1 = pinMap.get(conn.from), p2 = pinMap.get(conn.to);
       if (!p1 || !p2) {
@@ -852,12 +1078,74 @@ server.registerTool("sch_connect_pins", {
         errors.push({ kind: "conn", from: conn.from, to: conn.to, net: conn.net, error: "No collision-free orthogonal path" });
         continue;
       }
-      createdWires += await emitPoly(chosen, conn.net);
+      stagePoly(chosen, conn.net, false, true);
     }
 
     if (errors.length) {
       return { __error: "sch_connect_pins failed with " + errors.length + " errors: " + JSON.stringify(errors.slice(0, 8)) };
     }
+
+    // 3. Emit each connected wire island with at most ONE net label (0 labels when anchored by a NetFlag/NetPort)
+    const ptSegs = new Map();
+    plannedSegs.forEach((s, idx) => {
+      const k1 = s.net + "@" + ptKey(s.x1, s.y1);
+      const k2 = s.net + "@" + ptKey(s.x2, s.y2);
+      if (!ptSegs.has(k1)) ptSegs.set(k1, []);
+      if (!ptSegs.has(k2)) ptSegs.set(k2, []);
+      ptSegs.get(k1).push(idx);
+      ptSegs.get(k2).push(idx);
+    });
+    const emitLabelIdx = new Set();
+    const visited = new Uint8Array(plannedSegs.length);
+    for (let i = 0; i < plannedSegs.length; i++) {
+      if (visited[i]) continue;
+      const comp = [];
+      const queue = [i];
+      visited[i] = 1;
+      let hasFlag = false;
+      let hasConn = false;
+      let forceLabel = false;
+      while (queue.length) {
+        const cur = queue.shift();
+        comp.push(cur);
+        const s = plannedSegs[cur];
+        if (!s.isRail) hasConn = true;
+        if (s.isRail && s.wantNetLabel) forceLabel = true;
+        const k1 = s.net + "@" + ptKey(s.x1, s.y1);
+        const k2 = s.net + "@" + ptKey(s.x2, s.y2);
+        if (flaggedPts.has(k1) || flaggedPts.has(k2)) hasFlag = true;
+        for (const k of [k1, k2]) {
+          for (const nb of ptSegs.get(k) || []) {
+            if (!visited[nb]) { visited[nb] = 1; queue.push(nb); }
+          }
+        }
+      }
+      if ((!hasFlag && hasConn) || forceLabel || globalShowWireNet) {
+        let bestIdx = comp[0];
+        for (const cIdx of comp) {
+          if (plannedSegs[cIdx].len > plannedSegs[bestIdx].len) bestIdx = cIdx;
+        }
+        emitLabelIdx.add(bestIdx);
+      }
+    }
+
+    let createdWires = 0, createdFlags = 0, createdPorts = 0;
+    for (let i = 0; i < plannedSegs.length; i++) {
+      const s = plannedSegs[i];
+      if (emitLabelIdx.has(i)) await r.sch_PrimitiveWire.create([s.x1, s.y1, s.x2, s.y2], s.net);
+      else await r.sch_PrimitiveWire.create([s.x1, s.y1, s.x2, s.y2]);
+      createdWires++;
+    }
+    for (const pf of plannedFlags) {
+      if (pf.flag.type === "Port") {
+        await r.sch_PrimitiveComponent.createNetPort(pf.flag.direction || "BI", pf.net, pf.fx, pf.fy, pf.frot, pf.fmir);
+        createdPorts++;
+      } else {
+        await r.sch_PrimitiveComponent.createNetFlag(pf.flag.type, pf.net, pf.fx, pf.fy, pf.frot, pf.fmir);
+        createdFlags++;
+      }
+    }
+
     return {
       __ok: true,
       result: {
@@ -914,10 +1202,12 @@ server.registerTool("sch_draw_section", {
       const strokeWidth = s.strokeWidth ?? 1;
       const strokeStyle = s.strokeStyle ?? 1;
       const rx = s.cornerRadius ?? 8;
+      // sch_PrimitiveRectangle.create(x, yTop, width, height, rx, rotation, strokeColor, fillColor, strokeWidth, strokeStyle)
       let rectRes = null;
       try {
         rectRes = await r.sch_PrimitiveRectangle.create(minX, maxY, w, h, rx, 0, strokeColor, fillColor, strokeWidth, strokeStyle);
       } catch (e) {
+        // Retry with null fillColor if string 'none' rejected
         rectRes = await r.sch_PrimitiveRectangle.create(minX, maxY, w, h, rx, 0, strokeColor, null, strokeWidth, strokeStyle);
       }
       const fontSize = s.fontSize ?? 26;
@@ -1161,6 +1451,9 @@ server.registerTool("pcb_setup_board", {
       pos: z.string(),
       neg: z.string(),
     })).optional(),
+    rulePreset: z.string().optional().describe("Optional base DRC rule configuration name to clone (e.g. 'JLCPCB Capability(Multiple Layers Board)')."),
+    ruleName: z.string().optional().describe("Custom DRC rule configuration name when updating DRC parameters (default 'Custom-MCP-DRC')."),
+    diffPairLenToleranceMm: z.number().optional().describe("Update active DRC differential pair length tolerance max (mm), e.g. 60 for CAN-FD / USB-FS."),
     save: z.boolean().optional(),
   },
 }, async (cfg) => {
@@ -1261,6 +1554,37 @@ server.registerTool("pcb_setup_board", {
             out.diffPairs.push({ name: dp.name, error: e?.message || String(e) });
           }
         }
+      }
+
+      if (cfg.diffPairLenToleranceMm !== undefined) {
+        let baseCfg = null;
+        if (cfg.rulePreset) {
+          const preset = await r.pcb_Drc.getRuleConfiguration(cfg.rulePreset).catch(() => null);
+          const pForm = (preset?.config || preset)?.Physics?.["Differential Pair"]?.differentialPair?.form;
+          if (pForm?.strokeWidthTables && pForm?.diffPairSpacingTables) {
+            baseCfg = preset;
+          }
+        }
+        if (!baseCfg) {
+          baseCfg = await r.pcb_Drc.getCurrentRuleConfiguration();
+        }
+        const rootCfg = baseCfg?.config ? baseCfg.config : baseCfg;
+        const dpForm = rootCfg?.Physics?.["Differential Pair"]?.differentialPair?.form;
+        if (!dpForm) throw new Error("Differential Pair rule form not found in DRC config");
+        dpForm.differentailPairLenTolerMax = cfg.diffPairLenToleranceMm;
+        dpForm.toleranceUnit = "mm";
+        const ovw = await r.pcb_Drc.overwriteCurrentRuleConfiguration(rootCfg).catch(() => false);
+        const savedRule = cfg.ruleName
+          ? await r.pcb_Drc.saveRuleConfiguration(rootCfg, cfg.ruleName, true).catch(() => false)
+          : false;
+        const liveName = await r.pcb_Drc.getCurrentRuleConfigurationName().catch(() => null);
+        const liveCfg = await r.pcb_Drc.getCurrentRuleConfiguration().catch(() => null);
+        const liveTol = (liveCfg?.config || liveCfg)?.Physics?.["Differential Pair"]?.differentialPair?.form?.differentailPairLenTolerMax ?? null;
+        out.diffPairLenToleranceUpdated = typeof liveTol === "number" && Math.abs(liveTol - cfg.diffPairLenToleranceMm) < 1e-3;
+        out.overwriteRule = ovw;
+        out.savedRule = savedRule;
+        out.currentRuleName = liveName;
+        out.diffPairLenToleranceMm = liveTol;
       }
 
       out.allNetClasses = await r.pcb_Drc.getAllNetClasses().catch(() => null);
