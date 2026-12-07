@@ -37,7 +37,7 @@ def main(src, dst, spec_path):
         # look up a net literally named '$1N…' and silently drop the class rule -> use "…".
         return f"(class {net} \"{net}\"{m.group(2)}(rule\n        (width {r['width']})\n        (clearance {r['clearance']})\n      )"
 
-    t, n = re.subn(r"\(class (\S+) '[^']*'(\s*\(circuit\s*\(use_via via0\)\s*\)\s*)\(rule\s*\(width [\d.]+\)\s*\(clearance [\d.]+\)\s*\)", class_rule, t)
+    t, n = re.subn(r"\(class (\S+) (?:'[^']*'|\"[^\"]*\"|\S+)(\s*\(circuit\s*\(use_via via0\)\s*\)\s*)\(rule\s*\(width [\d.]+\)\s*\(clearance [\d.]+\)\s*\)", class_rule, t)
     t = re.sub(r"\(rule\(width [\d.]+\)\)", f"(rule(width {default['width']}))", t)
     t = re.sub(r"\(rule\(clear [\d.]+", f"(rule(clear {default['clearance']}", t)
     if spec.get("barrier"):

@@ -1022,6 +1022,26 @@ flowTool("pcb_flow_snapshot", "Render PCB view to PNG",
 
 flowTool("pcb_flow_save", "Save the active PCB", "pcb_Document.save() on the active PCB document.", {}, () => flow.save());
 
+flowTool("pcb_flow_native_autoroute", "Autoroute using EasyEDA Pro built-in engine (no Java required)",
+  "Run EasyEDA Pro V4.1+ pcb_Document.startAutoRouting (ultraFast in-browser or balanced/quality server job) and poll until done.",
+  {
+    mode: z.enum(["ultraFast", "balanced", "quality"]).optional().describe("Routing engine mode (default ultraFast)"),
+    keepExisting: z.boolean().optional().describe("Keep existing tracks/vias (default false)"),
+    timeoutSec: z.number().optional().describe("Timeout seconds (default 180)"),
+    layers: z.array(z.number()).optional().describe("Optional copper layer IDs e.g. [1,2,15,16]"),
+  },
+  (o) => flow.nativeAutoroute(o));
+
 const transport = new StdioServerTransport();
-if (sharedTab) process.stdin.once("end", () => { void sharedTab.close(); });
+if (sharedTab) {
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    void sharedTab.close().catch(() => {});
+  };
+  process.stdin.once("end", cleanup);
+  process.once("SIGINT", () => { cleanup(); setTimeout(() => process.exit(0), 250).unref(); });
+  process.once("SIGTERM", () => { cleanup(); setTimeout(() => process.exit(0), 250).unref(); });
+}
 await server.connect(transport);

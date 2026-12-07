@@ -11,7 +11,7 @@
 ```text
 ┌──────────────────────┐   stdio JSON-RPC   ┌─────────────────────────────────────┐
 │ Claude Code / Codex  │ ◄────────────────► │      easyeda-all-in-one-mcp         │
-│ Antigravity / Client │     (42 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
+│ Antigravity / Client │     (43 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
 └──────────────────────┘                    │  ├─ inventory/   (立创订单 & 现货库) │
                                             │  └─ pcb-flow/    (SA布局 + 布线引擎) │
                                             └─────────┬─────────────────┬─────────┘
@@ -40,7 +40,7 @@
 ### 前置依赖
 - **Node.js `>= 20`**
 - **Python `>= 3.10`**（仅用标准库运行 `pcb-flow` 布局/铺铜计算；运行 `inventory/sync_orders.py` 在线拉取订单时额外需要 `pip install requests`）
-- **可选（自动布线必需）**：**JDK `21+`** 与 `freerouting-2.1.0.jar`（将 jar 放到 `pcb-flow/freerouting-2.1.0.jar` 或设置环境变量 `FREEROUTING_JAR`；若 JDK 21 不在默认 `PATH`，可设置 `FREEROUTING_JAVA`）
+- **可选（使用本地 Freerouting 时需要）**：**JDK `21+`** 与 `freerouting-2.1.0.jar`（`flow.mjs` 内置 `findJava21()` 会自动按优先级探测 `FREEROUTING_JAVA`、`JAVA21_HOME`、`%LOCALAPPDATA%\easyeda-mcp\jdk-21`、系统安装目录及 `PATH`）。若不安装 Java 21，也可直接调用新增的 `pcb_flow_native_autoroute` 驱动 EasyEDA Pro V4.1+ 内置极速布线引擎完成无 Java 自动布线。
 
 ### 安装步骤
 
@@ -71,7 +71,7 @@ npm install
 
 ---
 
-## 3. MCP 工具一览（42 Tools）
+## 3. MCP 工具一览（43 Tools）
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
@@ -79,7 +79,7 @@ npm install
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参（不丢 LCSC）、全线段防重叠批量连线、图元重构网表、结构化 DRC、带弹窗自动确认的无头转 PCB |
 | **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
-| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting 自动布线、V4.1 内电层铺铜、过孔与丝印 |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting / 立创EDA原生双引擎自动布线、V4.1 内电层铺铜、过孔与丝印 |
 
 ---
 
@@ -93,7 +93,7 @@ npm run test:case1
 ```
 
 - **预期输出**：
-  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 42 个工具在线；
+  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 43 个工具在线；
   - `inventory_search("0603 22R")` 命中 `C22356629`、`inventory_search("0402 4.7k")` 命中 `C25900`、`inventory_search("0603 0.1uF")` 命中 `C6119867`；
   - `inventory_check_bom` 正确标注 3 件拥有 / 1 件缺货，以 `CASE 1 ALL PASSED.`（exit `0`）退出。
 
@@ -106,7 +106,7 @@ node examples/case2-rc4-red-panda-4layer/push_schematic.mjs --build
 node examples/case2-rc4-red-panda-4layer/setup_pcb_4layer.mjs
 ```
 
-- **预期输出**：`86` 颗器件自动放置、`320 / 320` 组引脚→网络绑定的零短路验证（`59` 网络、`0` 重叠、`0` DRC error）；无头转入 PCB（`414` 焊盘）后自动建立 `95 × 65 mm` 4 层板框、3 个网络类与 5 对差分对，完成 `overlap = 0` SA 布局及 `Inner1 (GND)` / `Inner2 (+3V3)` 内电层铺铜、缝合过孔与 PNG 出图。
+- **预期输出**：`86` 颗器件自动放置、`320 / 320` 组引脚→网络绑定的零短路验证（`59` 网络、`0` 重叠、`0` DRC error）；无头转入 PCB（`414` 焊盘）后自动建立 `95 × 65 mm` 4 层板框、3 个网络类与 5 对差分对，完成 `overlap = 0` SA 布局、4 层全网布通（`1472` 条走线 / `3666.2 mm` / `228` 个过孔）、`Inner1 (GND)` / `Inner2 (+3V3)` 内电层铺铜、缝合过孔与 PNG 出图保存。
 
 ### 案例 3：USB-C 5V + LED 最小板从零出图（评委在线快速端到端验证）
 
@@ -129,7 +129,7 @@ npm run test:case3
 | G2 | 立创个人订单库存打通与电子参数单位归一化选型 | **已完成** | Case 1（`inventory_search` / `inventory_check_bom` / `inventory_sync`） |
 | G3 | `.elibu` 符号引脚/极性解析与全线段防碰撞批量连线 | **已完成** | `lib_inspect_pinout` + `sch_wire_batch`（Case 2 & Case 3） |
 | G4 | 图元级网表重建、结构化 DRC 与带弹窗自动确认的无头转 PCB | **已完成** | `sch_build_netlist` + `sch_run_drc` + `sch_update_to_pcb` |
-| G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 实测通过；自动布线需 JDK 21+） |
+| G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 完成 4 层全网布线、`Inner1/Inner2` 铺铜与保存；支持免 Java 原生引擎及 JDK 21+ 自动发现） |
 
 ---
 

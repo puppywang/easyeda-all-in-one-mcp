@@ -6,7 +6,7 @@
 //   bus_nets (nets of the left domain), fixed {des:{x,y,rot}}, weights, t_start, t_end,
 //   net_rules {default|<net>: {width, clearance}}, pours [{net, x0, x1}],
 //   stitch [{net, x_range, count, min_spacing}], silk {pin_label_connector}
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,63 @@ const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const JAR = process.env.FREEROUTING_JAR || join(FLOW_DIR, "freerouting-2.1.0.jar");
 const PY = process.env.PYTHON || "python";
 const snippet = (name) => readFileSync(join(FLOW_DIR, "js", name), "utf-8").trim().replace(/;\s*$/, "");
+
+function parseJavaMajor(bin) {
+  try {
+    const r = spawnSync(bin, ["-version"], { encoding: "utf-8", timeout: 5000 });
+    const txt = ((r.stdout || "") + (r.stderr || "")).trim();
+    const m = txt.match(/version\s+"(\d+)/);
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function findJava21() {
+  const exe = process.platform === "win32" ? "java.exe" : "java";
+  const cands = [];
+  if (process.env.FREEROUTING_JAVA) cands.push(process.env.FREEROUTING_JAVA);
+  if (process.env.JAVA21_HOME) cands.push(join(process.env.JAVA21_HOME, "bin", exe));
+  const scanBase = (base, depth = 2) => {
+    if (!base || !existsSync(base)) return;
+    if (existsSync(join(base, "bin", exe))) cands.push(join(base, "bin", exe));
+    if (depth <= 0) return;
+    try {
+      for (const d of readdirSync(base, { withFileTypes: true })) {
+        if (d.isDirectory()) scanBase(join(base, d.name), depth - 1);
+      }
+    } catch {}
+  };
+  if (process.env.LOCALAPPDATA) scanBase(join(process.env.LOCALAPPDATA, "easyeda-mcp", "jdk-21"), 2);
+  for (const root of [
+    "C:\\Program Files\\Microsoft",
+    "C:\\Program Files\\Eclipse Adoptium",
+    "C:\\Program Files\\Java",
+    "/usr/lib/jvm",
+  ]) {
+    if (!existsSync(root)) continue;
+    try {
+      for (const d of readdirSync(root, { withFileTypes: true })) {
+        if (d.isDirectory() && /2[1-9]|3\d/.test(d.name)) scanBase(join(root, d.name), 1);
+      }
+    } catch {}
+  }
+  cands.push("java");
+  const seen = new Set();
+  const checked = [];
+  for (const c of cands) {
+    if (!c || seen.has(c)) continue;
+    seen.add(c);
+    if (c !== "java" && !existsSync(c)) continue;
+    const major = parseJavaMajor(c);
+    checked.push(`${c}=Java${major ?? "?"}`);
+    if (major !== null && major >= 21) return c;
+  }
+  throw new Error(
+    `Freerouting requires Java 21+ (checked: ${checked.join(", ") || "none"}). ` +
+    `Install portable JDK 21 to %LOCALAPPDATA%\\easyeda-mcp\\jdk-21 or set FREEROUTING_JAVA / JAVA21_HOME.`
+  );
+}
 
 // evalFn(src) runs an async-function source in the editor page and returns its value.
 // cdpSend(method, params) sends a raw CDP command (used for the Shift+B pour rebuild hotkey).
@@ -68,13 +125,7 @@ export function makeFlow({ evalFn, cdpSend }) {
       writeFileSync(w(dir, `${tag}_raw.dsn`), text);
       py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
       const t0 = Date.now();
-      const javaBin = process.env.FREEROUTING_JAVA || "java";
-      const jv = spawnSync(javaBin, ["-version"], { encoding: "utf-8" });
-      const jvTxt = ((jv.stdout || "") + (jv.stderr || "")).trim();
-      const jm = jvTxt.match(/version\s+"(\d+)/);
-      if (jm && Number(jm[1]) < 21) {
-        throw new Error(`Freerouting requires Java 21+ (found Java ${jm[1]} via '${javaBin}'). Prepared DSN is ready at ${w(dir, `${tag}.dsn`)}; install JDK 21+ or set FREEROUTING_JAVA.`);
-      }
+      const javaBin = findJava21();
       const p = spawnSync(javaBin, ["-jar", JAR, "-de", w(dir, `${tag}.dsn`), "-do", w(dir, `${tag}.ses`), "-mp", String(passes), "-mt", "1", "--gui.enabled=false"],
         { encoding: "utf-8", timeout: timeoutSec * 1000, maxBuffer: 256 << 20 });
       const out = (p.stdout || "") + (p.stderr || "");
@@ -199,6 +250,44 @@ export function makeFlow({ evalFn, cdpSend }) {
       return { segments: t.lines.length, totalMm: mm(Object.values(byLayer).reduce((a, b) => a + b, 0)),
         perLayerMm: Object.fromEntries(Object.entries(byLayer).map(([k, v]) => [k, mm(v)])), widthsMil: byWidth,
         vias: t.vias.length, viasByNet: t.vias.reduce((m, v) => ((m[v[0]] = (m[v[0]] || 0) + 1), m), {}) };
+    },
+
+    // Built-in EasyEDA Pro V4.1+ autorouter (ultraFast in-browser engine or cloud job). Zero Java dependency.
+    async nativeAutoroute({ mode = "ultraFast", keepExisting = false, timeoutSec = 180, layers } = {}) {
+      const optMap = { balanced: 0, routingEffect: 1, quality: 1, ultraFast: 2 };
+      const optimization = optMap[mode] ?? 2;
+      const startArgs = {
+        optimization,
+        existingPrimitiveMode: keepExisting ? "keep" : "remove",
+        ...(Array.isArray(layers) && layers.length ? { layers } : {}),
+      };
+      const startRes = await evalFn(`async () => {
+        const d = window._EXTAPI_ROOT_?.pcb_Document;
+        if (!d?.startAutoRouting) return { __error: "pcb_Document.startAutoRouting unavailable" };
+        try { return { __ok: true, result: await d.startAutoRouting(${JSON.stringify(startArgs)}) }; }
+        catch (e) { return { __error: e?.message || String(e) }; }
+      }`);
+      if (startRes?.__error) throw new Error(startRes.__error);
+      const jobId = typeof startRes?.result === "string" ? startRes.result : startRes?.result?.jobId;
+      if (!jobId) return { mode, started: startRes?.result ?? null, metrics: await flow.metrics() };
+      const deadline = Date.now() + timeoutSec * 1000;
+      let status = null;
+      while (Date.now() < deadline) {
+        const st = await evalFn(`async () => {
+          const d = window._EXTAPI_ROOT_.pcb_Document;
+          try { return { __ok: true, status: await d.getAutoJobStatus(${JSON.stringify(jobId)}), log: await d.getAutoJobLog?.(${JSON.stringify(jobId)}) }; }
+          catch (e) { return { __error: e?.message || String(e) }; }
+        }`);
+        if (st?.__error) throw new Error(st.__error);
+        status = st.status;
+        const sStr = String(status?.status || status?.state || status?.jobStatus || "").toLowerCase();
+        if (/(complete|done|finish|succeed|success|fail|error|cancel)/.test(sStr)) {
+          return { mode, jobId, status, log: st.log, metrics: await flow.metrics() };
+        }
+        await sleep(1500);
+      }
+      await evalFn(`async () => { try { await window._EXTAPI_ROOT_.pcb_Document.cancelAutoJob(${JSON.stringify(jobId)}); } catch {} return true; }`).catch(() => {});
+      throw new Error(`nativeAutoroute timed out after ${timeoutSec}s (jobId=${jobId}, lastStatus=${JSON.stringify(status)})`);
     },
   };
   return flow;

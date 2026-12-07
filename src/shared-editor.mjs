@@ -42,7 +42,9 @@ export function sharedEditor(entry) {
     if (matches.length !== 1) {
       throw new Error(`Expected one shared pro.lceda.cn/editor tab, found ${matches.length}. Select EASYEDA_PROFILE_ID and EASYEDA_SHARED_TAB_ID.`);
     }
-    session = (await call("attach_tab", { ...matches[0], ttl_seconds: 1800 })).session_id;
+    const rawTtl = Number(process.env.EASYEDA_ATTACH_TTL || 600);
+    const ttl_seconds = Math.min(1800, Math.max(30, Number.isFinite(rawTtl) ? Math.round(rawTtl) : 600));
+    session = (await call("attach_tab", { ...matches[0], ttl_seconds })).session_id;
   }
 
   return {
