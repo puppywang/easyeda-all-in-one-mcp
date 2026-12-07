@@ -82,6 +82,8 @@ class Cost:
         self.part_nets = {d: {n for _, n, _, _ in p["pads"] if n and n not in self.skip_nets} for d, p in parts.items()}
 
     def _box_viol(self, d, box):
+        if self.parts[d].get("fixed"):
+            return 0.0
         x0, y0, x1, y1 = box
         v = max(0.0, -self.half_x - x0) + max(0.0, x1 - self.half_x) + max(0.0, -self.half_y - y0) + max(0.0, y1 - self.half_y)
         if self.bar is not None:

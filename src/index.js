@@ -3,7 +3,7 @@
 // Supports both Chrome --remote-debugging-port and shared chrome-tabs extension bridge, plus LCSC inventory & pcb-flow.
 
 import WebSocket from "ws";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1690,6 +1690,58 @@ flowTool("pcb_flow_native_autoroute", "Autoroute using EasyEDA Pro built-in engi
     layers: z.array(z.number()).optional().describe("Optional copper layer IDs e.g. [1,2,15,16]"),
   },
   (o) => flow.nativeAutoroute(o));
+
+server.registerTool("pcb_export_fab", {
+  title: "Export PCB fabrication files (Gerber ZIP, BOM, CPL, iBOM, optional STEP)",
+  description: "Export Gerber (.zip), BOM (.csv), Pick-and-Place CPL (.csv), Interactive BOM (.html), and optional 3D STEP (.step) from the active PCB document into outDir.",
+  inputSchema: {
+    outDir: z.string().describe("Output directory path where exported manufacturing files will be saved."),
+    prefix: z.string().optional().describe("Filename prefix (default 'PCB_Fab')."),
+    includeStep: z.boolean().optional().describe("Also export 3D STEP model (best-effort, default false)."),
+  },
+}, async ({ outDir, prefix = "PCB_Fab", includeStep = false }) => {
+  const safePrefix = String(prefix || "PCB_Fab").replace(/[^\w.-]+/g, "_");
+  const jobs = [
+    { kind: "gerber", filename: `${safePrefix}_Gerber.zip`, expr: `m.getGerberFile(${JSON.stringify(safePrefix + "_Gerber")})` },
+    { kind: "bom", filename: `${safePrefix}_BOM.csv`, expr: `m.getBomFile(${JSON.stringify(safePrefix + "_BOM")}, "csv")` },
+    { kind: "cpl", filename: `${safePrefix}_CPL.csv`, expr: `m.getPickAndPlaceFile(${JSON.stringify(safePrefix + "_CPL")}, "csv", "mm")` },
+    { kind: "ibom", filename: `${safePrefix}_iBOM.html`, expr: `m.getInteractiveBomFile(${JSON.stringify(safePrefix + "_iBOM")})` },
+  ];
+  if (includeStep) {
+    jobs.push({ kind: "step", filename: `${safePrefix}.step`, expr: `m.get3DFile(${JSON.stringify(safePrefix)}, "step")` });
+  }
+  mkdirSync(outDir, { recursive: true });
+  const written = [];
+  const errors = [];
+  for (const j of jobs) {
+    const src = `async () => {
+      const m = window._EXTAPI_ROOT_?.pcb_ManufactureData;
+      if (!m) return { __error: "pcb_ManufactureData unavailable" };
+      const f = await ${j.expr};
+      if (!f || typeof f.arrayBuffer !== "function") return { __error: "empty or null File returned" };
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      let bin = "";
+      const CHUNK = 0x8000;
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+      }
+      return { __ok: true, result: { size: bytes.length, b64: btoa(bin), origName: f.name || "" } };
+    }`;
+    try {
+      const res = unwrap(await cdpEval(src, "pcb"));
+      if (res?.__error || res?.error || !res?.b64) {
+        errors.push({ kind: j.kind, error: res?.__error || res?.error || "empty response" });
+        continue;
+      }
+      const outPath = join(outDir, j.filename);
+      writeFileSync(outPath, Buffer.from(res.b64, "base64"));
+      written.push({ kind: j.kind, name: j.filename, path: outPath, size: res.size });
+    } catch (e) {
+      errors.push({ kind: j.kind, error: e?.message || String(e) });
+    }
+  }
+  return text({ outDir, files: written, errors });
+});
 
 const transport = new StdioServerTransport();
 if (sharedTab) {

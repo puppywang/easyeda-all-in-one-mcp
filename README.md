@@ -11,7 +11,7 @@
 ```text
 ┌──────────────────────┐   stdio JSON-RPC   ┌─────────────────────────────────────┐
 │ Claude Code / Codex  │ ◄────────────────► │      easyeda-all-in-one-mcp         │
-│ Antigravity / Client │     (45 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
+│ Antigravity / Client │     (46 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
 └──────────────────────┘                    │  ├─ inventory/   (立创订单 & 现货库) │
                                             │  └─ pcb-flow/    (SA布局 + 布线引擎) │
                                             └─────────┬─────────────────┬─────────┘
@@ -71,7 +71,7 @@ npm install
 
 ---
 
-## 3. MCP 工具一览（45 Tools）
+## 3. MCP 工具一览（46 Tools）
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
@@ -79,7 +79,7 @@ npm install
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_connect_pins`, `sch_draw_section`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参、分区框架绘制、共享母线与正交直连、全线段防碰撞批量连线、图元重构网表、结构化 DRC、无头转 PCB |
 | **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
-| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting / 立创EDA原生双引擎自动布线、V4.1 内电层铺铜、过孔与丝印 |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_export_fab` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、Freerouting / 立创EDA原生双引擎自动布线、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL 一键导出 |
 
 ---
 
@@ -93,7 +93,7 @@ npm run test:case1
 ```
 
 - **预期输出**：
-  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 45 个工具在线；
+  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 46 个工具在线；
   - `inventory_search("0603 22R")` 命中 `C22356629`、`inventory_search("0402 4.7k")` 命中 `C25900`、`inventory_search("0603 0.1uF")` 命中 `C6119867`；
   - `inventory_check_bom` 正确标注 3 件拥有 / 1 件缺货，以 `CASE 1 ALL PASSED.`（exit `0`）退出。
 

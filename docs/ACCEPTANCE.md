@@ -6,14 +6,14 @@
 
 | 编号 | 验收指标 | 预期行为 | 实测结果 | 备注 / 限制 |
 |---|---|---|---|---|
-| **A1** | 标准 MCP stdio 握手与工具注册 | 正常响应 `initialize` 与 `tools/list` | **通过**：共暴露 `45` 个结构化工具 | 支持 Node >= 20；支持 `SIGINT`/`SIGTERM` 优雅释放共享标签页 |
+| **A1** | 标准 MCP stdio 握手与工具注册 | 正常响应 `initialize` 与 `tools/list` | **通过**：共暴露 `46` 个结构化工具 | 支持 Node >= 20；支持 `SIGINT`/`SIGTERM` 优雅释放共享标签页 |
 | **A2** | 空工作区调用 `project_info` | 不得抛出 Schema `-32602` | **通过**：`undefined` 安全序列化为 `"null"` | — |
 | **A3** | 立创个人库存同步与参数归一化检索 | 识别 `R/Ω`、`k/kΩ`、`nF/uF/104` 等价搜索 | **通过**：Case 1 全部断言 `[PASS]`；在真实 86 器件板上达到 `77.9%` 现货复用 | 抓取真实订单需用户自备有效 `.szlcsc.com` Cookie |
 | **A4** | `.elibu` 符号实时解包与极性检测 | 返回真实引脚坐标并识别二脚二极管/LED 阴极 | **通过**：准确识别 `SS54`、`SMF16A`、`CT-1608UWC-P4` 的 Pin 1 为阴极 | 依赖已打开的 EasyEDA Pro 编辑器上下文 |
 | **A5** | 原理图防碰撞直连、分区框与网表审计 | 同线段/异网碰撞前预拦截；模块内正交直连 + 可读标注 + `0` 短路校验 | **通过**：Case 2 重构为 6 大分区框，完成 `39` 条母线 + `45` 组直连（网络标签降至 `153`）、朝左 `NetPort` 自动正字朝向与无重影导线标号、`320 / 320` 引脚→网络绑定与 `0` 重叠/`0` DRC error | 已修复 `getAllPinsByPrimitiveId` 引脚方向属性名 `rotation`、合并导线步长 `4` 解析、网格 5 对齐与 `showWireNet` 去重 |
 | **A6** | 结构化原理图 DRC 与无头转 PCB | `sch_run_drc` 返回详细规则分组；`sch_update_to_pcb` 自动点击确认模态框并落盘 | **通过**：`RC4` 工程转入 `PCB1` 实测 `86` 封装、`59` 网络、`Netlist Error: 0` | 依赖浏览器中 EasyEDA Pro 中文/英文确认按钮文本 |
 | **A7** | 一键 4 层板参数与规则配置（`pcb_setup_board`） | 完成 4 层切换、Layer 11 倒角板框、网络类、差分对与 V4.1 DRC 规则更新 | **通过**：`95×65 mm` 板框 + `Inner1/Inner2` + 3 网络类 + 5 差分对（`120 mm` 等长容差实读生效 `120.0 mm`） | 采用 V4.1 `overwriteCurrentRuleConfiguration`（兼容 tables 校验架构） |
-| **A8** | `pcb-flow` 矩形板 SA 布局、4 层自动布线与全 `0` DRC | 支持 `0` 焊盘重叠对齐、NPTH 槽孔避让、4 层全网布线、`Inner1/Inner2` 铺铜、缝合过孔与严格 DRC | **通过**：Case 2 `apply_place.js` `0` 错位/重叠；`RunFreerouting.java` **59.1 s** 完成 4 层 0 飞线布通（`1301` 条走线 / `4069.1 mm` / `vias: 114 == sesVias: 114` + `12` 缝合过孔，`2/2` 内电层填充），**`pcb_Drc.check(true,false,true)` 返回 `[]`（0 错误）**并保存 | 通过 `RunFreerouting.java` 绕开 Freerouting 2.1.0 CLI 错版 SES 导出及 float 惩罚参数限制，`dsn_prep.py` 自动外扩无网络圆形 NPTH `+13 mil`，`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py` 避让；保留免 Java 原生引擎备选 |
+| **A8** | `pcb-flow` 矩形板 SA 布局、4 层自动布线与全 `0` DRC | 支持 `0` 焊盘重叠对齐、NPTH 槽孔避让、4 层全网布线、`Inner1/Inner2` 铺铜、缝合过孔、丝印与严格 DRC + 制造文件导出 | **通过**：Case 2 方案 B `placer.py` 贴边豁免 `overlap=0`、`apply_place.js` `0` 错位/重叠；`RunFreerouting.java` 完成 4 层 0 飞线布通（`1251` 条走线 / `3599.0 mm` / `vias: 103 == sesVias: 103` + 缝合过孔，`29/5` 铜皮填充），`pcb_flow_silk` `86/86`、**`pcb_Drc.check(true,true,true)` 全检返回 `[]`（0 错误/警告）**，并经 `pcb_export_fab` 导出 `Gerber.zip` / `BOM.csv` / `CPL.csv` 后保存 | 通过 `RunFreerouting.java` 绕开 Freerouting 2.1.0 CLI 错版 SES 导出及 float 惩罚参数限制，`dsn_prep.py` 自动外扩无网络圆形 NPTH `+13 mil`，`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py` 避让；`pcb_export_fab` 按产物分批转换避免大尺寸单次超限 |
 
 ---
 
