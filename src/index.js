@@ -1641,16 +1641,22 @@ flowTool("pcb_flow_apply_placement", "Apply a placement candidate",
   "Delete all tracks/vias/pours, then move components to candidate `seed` from work/candidates.json.",
   { workDir, seed: z.number() }, ({ workDir, seed }) => flow.applyPlacement(workDir, seed));
 
-flowTool("pcb_flow_autoroute", "Autoroute with Freerouting",
-  "Export Specctra DSN, inject floorplan net_rules + barrier keepout, run Freerouting headless, import the SES and re-apply net widths. " +
+const engine = z.enum(["freerouting", "freerouting-cli", "fastroute"]).optional()
+  .describe("autorouter: freerouting (2.1.0 jar via Java), freerouting-cli (Freerouting 2.5+ native CLI) or fastroute (Rust port); " +
+    "default floorplan.json \"router\", env PCB_FLOW_ROUTER, else freerouting-cli when installed under %LOCALAPPDATA%/easyeda-mcp/routers/freerouting-<version>/, else the 2.1.0 jar");
+
+flowTool("pcb_flow_autoroute", "Autoroute (Freerouting / fastroute)",
+  "Export Specctra DSN, inject floorplan net_rules, barrier keepout and the pours as planes (floorplan dsn_planes: solid | shared | off), " +
+  "run the autorouter headless, import the SES and re-apply net widths. " +
   "Returns unrouted count, vias, clearance violations. Set doImport=false to only score.",
-  { workDir, passes: z.number().optional(), timeoutSec: z.number().optional(), doImport: z.boolean().optional() },
+  { workDir, passes: z.number().optional(), timeoutSec: z.number().optional(), doImport: z.boolean().optional(), engine,
+    optimize: z.boolean().optional().describe("run the optimizer within timeoutSec (default true); false = route only, ~1 min on RC4") },
   ({ workDir, ...o }) => flow.autoroute(workDir, o));
 
 flowTool("pcb_flow_explore", "Route all placement candidates, keep the best",
   "For every candidate in work/candidates.json: apply, route `trials` times (Freerouting is randomised), keep the best run; " +
   "rank candidates by (unrouted, vias, HPWL); re-apply the winner and import its winning SES (deterministic).",
-  { workDir, passes: z.number().optional(), timeoutSec: z.number().optional(), trials: z.number().optional().describe("routing runs per candidate (default 3)") }, ({ workDir, ...o }) => flow.explore(workDir, o));
+  { workDir, passes: z.number().optional(), timeoutSec: z.number().optional(), trials: z.number().optional().describe("routing runs per candidate (default 3)"), engine }, ({ workDir, ...o }) => flow.explore(workDir, o));
 
 flowTool("pcb_flow_pours", "Create domain pours + rebuild",
   "Replace all pours with floorplan.pours (each on top+bottom, clipped by board outline), then rebuild copper (Shift+B) and wait for fills.",

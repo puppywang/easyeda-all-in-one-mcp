@@ -41,6 +41,9 @@
 - **Node.js `>= 20`**
 - **Python `>= 3.10`**（仅用标准库运行 `pcb-flow` 布局/铺铜计算；运行 `inventory/sync_orders.py` 在线拉取订单时额外需要 `pip install requests`）
 - **可选（使用本地 Freerouting 时需要）**：**JDK `21+`** 与 `freerouting-2.1.0.jar`（`flow.mjs` 内置 `findJava21()` 会自动按优先级探测 `FREEROUTING_JAVA`、`JAVA21_HOME`、`%LOCALAPPDATA%\easyeda-mcp\jdk-21`、系统安装目录及 `PATH`）。若不安装 Java 21，也可直接调用新增的 `pcb_flow_native_autoroute` 驱动 EasyEDA Pro V4.1+ 内置极速布线引擎完成无 Java 自动布线。
+- **推荐（自动布线引擎）**：[Freerouting 2.6 原生 CLI](https://github.com/freerouting/freerouting/releases)（`freerouting-cli-<版本>-windows-x64.zip`，免 Java），解压到 `%LOCALAPPDATA%\easyeda-mcp\routers\freerouting-<版本>\` 或设置 `FREEROUTING_CLI`；装好后 `pcb_flow_autoroute` 默认使用它。可选 [fastroute](https://github.com/parisxmas/fastroute/releases)（Rust 移植版，放到 `routers\fastroute-<版本>\` 或设置 `FASTROUTE`）。
+  - 选择引擎：`pcb_flow_autoroute` / `pcb_flow_explore` 的 `engine` 参数（`freerouting-cli` | `fastroute` | `freerouting`），或 `floorplan.json` 的 `"router"`，或环境变量 `PCB_FLOW_ROUTER`。`optimize: false` 只布线不优化（RC4 约 1 分钟），适合快速试布。
+  - 平面：`dsn_prep.py` 把 `floorplan.json` 的 `pours` 声明为 DSN 平面，默认 `"dsn_planes": "solid"`（只放铺铜的内层标为电源层，不走信号线），电源/地网络改为「短线 + 过孔进平面」。`"shared"` 只声明平面，`"off"` 恢复旧行为。Freerouting 2.1.0 处理不了平面连接，使用它时自动按 `off` 生成 DSN。
 - **可选（使用 `pcb_flow_analyze` 布局反馈时需要）**：free-router 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
 
 ### 安装步骤

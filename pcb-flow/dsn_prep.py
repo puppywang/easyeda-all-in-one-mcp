@@ -23,8 +23,53 @@ def strip_block(text, head):
         j += 1
 
 
-def main(src, dst, spec_path):
+def _dsn_layer_name(layer_id):
+    lid = int(layer_id)
+    return {1: "TopLayer", 2: "BottomLayer"}.get(lid, f"Inner{lid - 14}" if 15 <= lid <= 46 else str(layer_id))
+
+
+def declare_planes(t, spec):
+    """Declare floorplan "pours" as Specctra planes, so the router connects their nets with a short stub + via
+    instead of routing them as long signal traces. EasyEDA exports every copper layer as a plain signal layer
+    and no (plane ...), which made Freerouting route GND / +3V3 like any other net.
+
+    floorplan.json "dsn_planes": "solid" (default) also marks an inner layer that holds a pour as (type power),
+    keeping the plane free of signal traces; "shared" declares the planes but leaves the layers routable;
+    "off" keeps the old behaviour.
+    """
+    mode = spec.get("dsn_planes") or "solid"
+    pours = spec.get("pours") or []
+    if mode == "off" or not pours:
+        return t, []
+    hx = spec.get("board_half_x", spec.get("board_half"))
+    hy = spec.get("board_half_y", spec.get("board_half"))
+    layer_names = set(re.findall(r"\(layer (\S+)\s*\(type", t))
+    planes, done = [], []
+    for p in pours:
+        x0, x1 = p.get("x0", -hx) + hx, p.get("x1", hx) + hx
+        y0, y1 = p.get("y0", -hy) + hy, p.get("y1", hy) + hy
+        for lid in p.get("layers") or []:
+            lay = _dsn_layer_name(lid)
+            if lay not in layer_names:
+                continue
+            planes.append(f"    (plane {p['net']} (polygon {lay} 0 {x0} {y0} {x1} {y0} {x1} {y1} {x0} {y1} {x0} {y0}))\n")
+            done.append((p["net"], lay))
+    if not planes:
+        return t, []
+    if mode == "solid":
+        for _, lay in done:
+            if lay.startswith("Inner"):  # top/bottom pours share the layer with the parts' pads
+                t = re.sub(rf"(\(layer {re.escape(lay)}\s*\(type )signal\)", r"\1power)", t, count=1)
+    i = t.find("\n  (placement")
+    j = t.rfind("\n", 0, t.rfind(")", 0, i)) + 1  # line holding the closing paren of (structure ...)
+    t = t[:j] + "".join(planes) + t[j:]
+    return t, [f"{net}@{lay}{' (power)' if mode == 'solid' and lay.startswith('Inner') else ''}" for net, lay in done]
+
+
+def main(src, dst, spec_path, planes=None):
     spec = json.load(open(spec_path, encoding="utf-8"))
+    if planes:  # caller override, e.g. "off" for routers that cannot connect to planes
+        spec["dsn_planes"] = planes
     t = open(src, encoding="utf-8").read()
     t = strip_block(t, "(wiring")
     rules = spec["net_rules"]
@@ -85,8 +130,10 @@ def main(src, dst, spec_path):
         print(f"classes rewritten: {n}, keepout x=[{x0},{x1}] (DSN coords), npth expanded: {npth_expanded}")
     else:
         print(f"classes rewritten: {n}, no barrier keepout, npth expanded: {npth_expanded}")
+    t, planes = declare_planes(t, spec)
+    print(f"planes: {', '.join(planes) or 'none'}")
     open(dst, "w", encoding="utf-8", newline="\n").write(t)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    main(*sys.argv[1:5])
