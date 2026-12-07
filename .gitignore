@@ -1,0 +1,25 @@
+# Dependencies & build caches
+node_modules/
+__pycache__/
+*.pyc
+*.pyo
+*.bak*
+.env
+.DS_Store
+Thumbs.db
+
+# Private LCSC account cookies & personal order data (NEVER commit!)
+inventory/cookies.json
+inventory/orders_raw.json
+inventory/inventory.json
+inventory/boxes.json
+inventory/inventory.html
+
+# Large binary toolchains (fetch separately or set FREEROUTING_JAR)
+pcb-flow/*.jar
+
+# Scratch / generated example outputs
+examples/**/work/
+examples/**/img/
+*.probe_pins.json
+*.lceda_build_report.json
