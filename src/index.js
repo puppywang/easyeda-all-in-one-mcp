@@ -1666,7 +1666,8 @@ flowTool("pcb_flow_silk", "Auto-place silkscreen labels",
   { workDir }, ({ workDir }) => flow.silk(workDir));
 
 flowTool("pcb_flow_stitch", "Add stitching vias",
-  "Place floorplan.stitch vias for each pour net at legal sites nearest that net's pads (clear of pads/tracks/vias/bodies/edge).",
+  "Place floorplan.stitch vias for each pour net at legal sites nearest that net's pads (clear of pads/tracks/vias/bodies/edge), " +
+  "then rebuild the pours so they clear the new vias.",
   { workDir }, ({ workDir }) => flow.stitch(workDir));
 
 flowTool("pcb_flow_drc", "DRC summary", "Run pcb_Drc.check and return error categories with counts and example messages.",
@@ -1685,18 +1686,21 @@ const flowMove = z.object({ ref: z.string(), x: z.number(), y: z.number(), rot: 
 
 server.registerTool("pcb_flow_analyze", {
   title: "Routability feedback for placement (free-router)",
-  description: "Snapshot the live PCB (board, tracks, DSN) and run the free-router analyser. Returns a Markdown summary for the " +
-    "placement agent: metrics (crossings, vias, unrouted, congestion, decap/crystal distance, diff-pair skew) and issues with " +
-    "region, nets, blamed components + why, and suggested moves {ref,x,y,rot} whose gain was verified on a copy (proxy: " +
-    "crossings / wire length / congestion; negative gain = better), plus proposed persistent rules (near, orient, keepout, " +
-    "reserve_channel, diff_pair) to fold into floorplan.json. Loop: analyze -> pick moves -> analyze with `moves` (offline what-if, " +
+  description: "Snapshot the live PCB (board, tracks, DSN, and best-effort the schematic parts -> work/sch.json) and run the " +
+    "free-router analyser (with its global router). Returns a Markdown summary for the placement agent: metrics (crossings, vias, " +
+    "unrouted, congestion, global-route estimate, decap/crystal distance, diff-pair skew) and issues with region, nets, blamed " +
+    "components + why, and suggested moves (from pose -> to {ref,x,y,rot}) whose gain was verified on a copy (proxy screen, then " +
+    "incremental global routing; negative gain = better; conflicts across issues are flagged), a recommended bundle of moves that " +
+    "are jointly legal (JSON array, pass it straight to `moves` / pcb_flow_apply_moves), plus proposed persistent rules (near, " +
+    "orient, keepout, reserve_channel, diff_pair, plane_fanout) to fold into floorplan.json. Decap ownership comes from the " +
+    "schematic when work/sch.json exists. Loop: analyze -> pick moves -> analyze with `moves` (offline what-if, " +
     "nothing written to the editor) -> pcb_flow_apply_moves -> re-route -> analyze with compareTo='previous'. " +
     "Units: mil, board centre origin, y up. Report files go to <workDir>/work/analysis/<run>/ (report.json, summary.md, overlay.png).",
   inputSchema: {
     workDir,
     refresh: z.boolean().optional().describe("re-read board/tracks/DSN from the editor first (default true; false = reuse work/ files, no editor needed)"),
     preroute: z.boolean().optional().describe("ignore existing tracks: placement-only analysis"),
-    moves: z.array(flowMove).optional().describe("hypothetical moves applied offline before analysis (implies preroute)"),
+    moves: z.array(flowMove).optional().describe("hypothetical moves applied offline before analysis (always pre-route; omitted rot = keep)"),
     compareTo: z.string().optional().describe("'previous' or a run directory: append a diff (resolved/new/worse issues, metric deltas)"),
     top: z.number().optional().describe("issues in the summary (default 12)"),
     whatif: z.boolean().optional().describe("evaluate move suggestions (default true; false is faster)"),
@@ -1704,13 +1708,15 @@ server.registerTool("pcb_flow_analyze", {
 }, async ({ workDir, ...o }) => {
   try {
     const r = await flow.analyze(workDir, o);
-    const brief = { out: r.out, files: r.files, issues: r.issues, rules: r.rules, diffAgainst: r.diffAgainst };
+    const brief = { out: r.out, files: r.files, issues: r.issues, rules: r.rules, diffAgainst: r.diffAgainst,
+      bundle: r.bundle, schematic: r.schematic, schSnapshot: r.schSnapshot };
     return text(r.summary + (r.diff ? "\n\n" + r.diff : "") + "\n\n```json\n" + JSON.stringify(brief, null, 1) + "\n```\n");
   } catch (e) { return text({ error: e.message }); }
 });
 
 flowTool("pcb_flow_apply_moves", "Apply component moves in the editor",
-  "Move components by designator to absolute {x, y, rot} (mil, as in pcb_flow_analyze suggestions). Wipes tracks/vias/pours " +
+  "Move components by designator to absolute {x, y, rot} (mil, as in pcb_flow_analyze suggestions; omitted rot keeps the current " +
+  "rotation). Wipes tracks/vias/pours " +
   "(routing is invalid after a placement change) and refreshes work/board.json. Re-route afterwards.",
   { workDir, moves: z.array(flowMove) }, ({ workDir, moves }) => flow.applyMoves(workDir, moves));
 

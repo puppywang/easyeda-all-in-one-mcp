@@ -229,7 +229,10 @@ export function makeFlow({ evalFn, cdpSend }) {
       writeFileSync(w(dir, "stitch_raw.dsn"), text);
       const log = py(dir, "stitch.py", [w(dir, "tracks.json"), w(dir, "board.json"), w(dir, "stitch_raw.dsn"), join(dir, "floorplan.json"), w(dir, "stitch_plan.json")]);
       const vias = JSON.parse(readFileSync(w(dir, "stitch_plan.json"), "utf-8"));
-      return { log: log.trim(), created: await run("add_vias.js", { vias }) };
+      const created = await run("add_vias.js", { vias });
+      // pours were filled before these vias existed: refill, or DRC reports pour-to-via clearance errors
+      const rebuild = vias.length ? await flow.rebuildPours() : null;
+      return { log: log.trim(), created, rebuild };
     },
 
     async drc() {
@@ -305,17 +308,41 @@ export function makeFlow({ evalFn, cdpSend }) {
       throw new Error(`nativeAutoroute timed out after ${timeoutSec}s (jobId=${jobId}, lastStatus=${JSON.stringify(status)})`);
     },
 
+    // Schematic parts (designator, value, position, pin positions) -> work/sch.json. free-router uses it for component
+    // values and to tell which IC a decoupling cap serves (caps are drawn next to their IC). Read-only and best
+    // effort: if the schematic API is not reachable from the PCB page, an existing sch.json is left untouched.
+    async readSchematic(dir) {
+      const v = await evalFn(`async () => { const r = window._EXTAPI_ROOT_; try {
+        const all = await r.sch_PrimitiveComponent.getAll();
+        const parts = (Array.isArray(all) ? all : []).filter((c) => c.componentType === 'part');
+        const out = [];
+        for (const c of parts) {
+          const pins = await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId);
+          out.push({ designator: c.designator, name: c.name, x: c.x, y: c.y,
+            pins: (Array.isArray(pins) ? pins : []).map((p) => ({ num: p.pinNumber ?? p.number, x: p.x, y: p.y })) });
+        }
+        return { __ok: true, result: out };
+      } catch (e) { return { __error: e.name + ': ' + e.message }; } }`);
+      if (!v || v.__error) return { ok: false, error: v?.__error || "no result" };
+      const parts = v.result.filter((p) => p.designator);
+      if (!parts.length) return { ok: false, error: "schematic API returned no parts" };
+      writeFileSync(w(dir, "sch.json"), JSON.stringify(parts));
+      return { ok: true, parts: parts.length };
+    },
+
     // Routability feedback via free-router (separate Python package): attributed issues, verified
     // move suggestions and proposed placement rules for the placement agent. Analysis runs offline in Python;
     // with refresh=true the live board / tracks / DSN are snapshotted from the editor first.
     async analyze(dir, { refresh = true, preroute = false, moves, top = 12, out, compareTo, whatif = true, render = true,
       timeoutSec = 300 } = {}) {
-      const files = { board: w(dir, "board.json"), tracks: w(dir, "tracks.json"), dsn: w(dir, "analyze.dsn") };
+      const files = { board: w(dir, "board.json"), tracks: w(dir, "tracks.json"), dsn: w(dir, "analyze.dsn"), sch: w(dir, "sch.json") };
+      let schSnapshot = null;
       if (refresh) {
         await flow.readBoard(dir);
-        if (!preroute) writeFileSync(files.tracks, JSON.stringify(await run("read_tracks.js")));
+        if (!preroute && !moves?.length) writeFileSync(files.tracks, JSON.stringify(await run("read_tracks.js")));
         const { text } = await run("export_dsn.js");
         writeFileSync(files.dsn, text);
+        schSnapshot = await flow.readSchematic(dir).catch((e) => ({ ok: false, error: e.message }));
       }
       if (!existsSync(files.board)) throw new Error(`${files.board} missing: run with refresh=true or pcb_flow_read_board first`);
       if (!existsSync(files.dsn)) files.dsn = [w(dir, "route.dsn"), w(dir, "route_raw.dsn")].find(existsSync) || files.dsn;
@@ -328,7 +355,10 @@ export function makeFlow({ evalFn, cdpSend }) {
       const args = ["analyze", "--board", files.board, "--out", outDir, "--top", String(top), "--json"];
       if (existsSync(join(dir, "floorplan.json"))) args.push("--floorplan", join(dir, "floorplan.json"));
       if (existsSync(files.dsn)) args.push("--dsn", files.dsn);
-      if (!preroute && existsSync(files.tracks)) args.push("--tracks", files.tracks);
+      // moves are applied offline and invalidate the copper: a what-if run is always pre-route
+      if (!preroute && !moves?.length && existsSync(files.tracks)) args.push("--tracks", files.tracks);
+      const sch = [files.sch, w(dir, "sch_geometry.json")].find(existsSync);
+      if (sch) args.push("--sch", sch);
       if (moves?.length) {
         const mf = join(outDir + ".moves.json");
         writeFileSync(mf, JSON.stringify(moves, null, 1));
@@ -337,7 +367,7 @@ export function makeFlow({ evalFn, cdpSend }) {
       if (!whatif) args.push("--no-whatif");
       if (!render) args.push("--no-render");
       const brief = JSON.parse(freeRouter(args, timeoutSec));
-      const res = { ...brief, summary: readFileSync(brief.files.summary, "utf-8") };
+      const res = { ...brief, summary: readFileSync(brief.files.summary, "utf-8"), schSnapshot, schematic: sch || null };
       const base = compareTo === "previous" ? previous : compareTo;
       if (base && existsSync(join(base, "report.json"))) {
         res.diffAgainst = base;
@@ -351,7 +381,13 @@ export function makeFlow({ evalFn, cdpSend }) {
     // Move components by designator (x, y, rot as reported by pcb_flow_analyze suggestions). Like
     // applyPlacement this wipes tracks/vias/pours, because routing is invalid after a placement change.
     async applyMoves(dir, moves) {
-      const place = Object.fromEntries(moves.map((m) => [m.ref, { x: m.x, y: m.y, rot: m.rot ?? 0 }]));
+      // an omitted rot keeps the part's current rotation (never silently reset to 0)
+      const cur = existsSync(w(dir, "board.json"))
+        ? Object.fromEntries(JSON.parse(readFileSync(w(dir, "board.json"), "utf-8")).comps.map((c) => [c.des, c.rot]))
+        : {};
+      const missingRot = moves.filter((m) => m.rot == null && cur[m.ref] == null).map((m) => m.ref);
+      if (missingRot.length) throw new Error(`rot omitted and current rotation unknown for ${missingRot.join(", ")}: pass rot or refresh board.json`);
+      const place = Object.fromEntries(moves.map((m) => [m.ref, { x: m.x, y: m.y, rot: m.rot ?? cur[m.ref] }]));
       const res = await run("apply_place.js", { place });
       await flow.readBoard(dir);
       return { moved: moves.length, ...res };
