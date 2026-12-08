@@ -2,6 +2,7 @@
 
 - drops any existing (wiring ...) so the router starts clean
 - rewrites per-net class width/clearance from floorplan.json "net_rules"
+- applies floorplan.json "diff_pairs" width_mil / gap_mil (see pair_widths, apply_diff_pairs)
 - adds a copper keepout over the isolation barrier strip
 EasyEDA DSN origin is the board's lower-left corner, so board-centre coords are shifted by board_half.
 """
@@ -66,6 +67,67 @@ def declare_planes(t, spec):
     return t, [f"{net}@{lay}{' (power)' if mode == 'solid' and lay.startswith('Inner') else ''}" for net, lay in done]
 
 
+def block_end(text, start):
+    """Index of the parenthesis closing the block that opens at text[start] (-1 if unbalanced)."""
+    depth = 0
+    for j in range(start, len(text)):
+        if text[j] == "(":
+            depth += 1
+        elif text[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j
+    return -1
+
+
+def pair_widths(spec):
+    """{net: width} from floorplan "diff_pairs" entries with width_mil (e.g. written by `free-router rules gen`).
+    An explicit "net_rules" entry for the net wins."""
+    rules = spec.get("net_rules") or {}
+    out = {}
+    for dp in spec.get("diff_pairs") or []:
+        w = dp.get("width_mil")
+        if w is None:
+            continue
+        for net in (dp.get("p"), dp.get("n")):
+            if net and net not in rules:
+                out[net] = w
+    return out
+
+
+def apply_diff_pairs(t, spec, class_names):
+    """P-N spacing of each diff pair with gap_mil, as a wire-to-wire class_class clearance rule.
+
+    Freerouting 2.6 (io/specctra/parser/Network.java) reads
+        (class_class (classes A B) (rule (clearance v (type wire_wire))))
+    and sets the clearance between the two classes' traces to v, lower or higher than the classes' own
+    clearance; pins keep theirs. It has no diff-pair routing (the "diff_pair" keyword is not read), so this only
+    sets the minimum P-N trace spacing: the pair is still routed as two separate nets.
+    Written only where the gap differs from the pair's ordinary clearance (otherwise it would change nothing).
+    """
+    rules = spec.get("net_rules") or {}
+    default = rules.get("default") or {}
+    lines, done = [], []
+    for dp in spec.get("diff_pairs") or []:
+        p, n, gap = dp.get("p"), dp.get("n"), dp.get("gap_mil")
+        if gap is None or p not in class_names or n not in class_names:
+            continue
+        clr = max(float((rules.get(x) or default).get("clearance", 0)) for x in (p, n))
+        if abs(float(gap) - clr) < 1e-6:
+            continue
+        lines.append(f"    (class_class (classes {class_names[p]} {class_names[n]})"
+                     f" (rule (clearance {gap} (type wire_wire))))\n")
+        done.append(f"{p}/{n} {gap}")
+    i = t.find("(network")
+    j = block_end(t, i) if lines and i >= 0 else -1
+    if j < 0:
+        return t, []
+    k = t.rfind("\n", 0, j) + 1  # start of the line holding the closing paren of (network ...)
+    if t[k:j].strip():  # the paren shares its line with content: insert right before it
+        return t[:j] + "\n" + "".join(lines) + "  " + t[j:], done
+    return t[:k] + "".join(lines) + t[k:], done
+
+
 def main(src, dst, spec_path, planes=None):
     spec = json.load(open(spec_path, encoding="utf-8"))
     if planes:  # caller override, e.g. "off" for routers that cannot connect to planes
@@ -74,10 +136,13 @@ def main(src, dst, spec_path, planes=None):
     t = strip_block(t, "(wiring")
     rules = spec["net_rules"]
     default = rules["default"]
+    pair_w = pair_widths(spec)
+    class_names = {}
 
     def class_rule(m):
         net = m.group(1)
-        r = rules.get(net, default)
+        class_names[net] = net
+        r = rules.get(net) or ({**default, "width": pair_w[net]} if net in pair_w else default)
         # EasyEDA quotes net names with ' but declares no (string_quote '), so Freerouting would
         # look up a net literally named '$1N…' and silently drop the class rule -> use "…".
         return f"(class {net} \"{net}\"{m.group(2)}(rule\n        (width {r['width']})\n        (clearance {r['clearance']})\n      )"
@@ -132,6 +197,10 @@ def main(src, dst, spec_path, planes=None):
         print(f"classes rewritten: {n}, no barrier keepout, npth expanded: {npth_expanded}")
     t, planes = declare_planes(t, spec)
     print(f"planes: {', '.join(planes) or 'none'}")
+    if spec.get("diff_pairs"):
+        t, gaps = apply_diff_pairs(t, spec, class_names)
+        widths = ", ".join(f"{k} {v}" for k, v in pair_w.items())
+        print(f"diff pairs: width {widths or 'none'}; P-N gap {', '.join(gaps) or 'none'}")
     open(dst, "w", encoding="utf-8", newline="\n").write(t)
 
 
