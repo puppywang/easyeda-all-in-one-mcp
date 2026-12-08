@@ -3,6 +3,7 @@
 - drops any existing (wiring ...) so the router starts clean
 - rewrites per-net class width/clearance from floorplan.json "net_rules"
 - applies floorplan.json "diff_pairs" width_mil / gap_mil (see pair_widths, apply_diff_pairs)
+  and declares each pair with its gap / max skew (see declare_pairs; read by our Freerouting fork)
 - adds a copper keepout over the isolation barrier strip
 EasyEDA DSN origin is the board's lower-left corner, so board-centre coords are shifted by board_half.
 """
@@ -118,14 +119,54 @@ def apply_diff_pairs(t, spec, class_names):
         lines.append(f"    (class_class (classes {class_names[p]} {class_names[n]})"
                      f" (rule (clearance {gap} (type wire_wire))))\n")
         done.append(f"{p}/{n} {gap}")
+    t, ok = insert_in_network(t, lines)
+    return t, done if ok else []
+
+
+def insert_in_network(t, lines):
+    """Insert whole lines just before the closing paren of (network ...); (text, inserted?)."""
     i = t.find("(network")
     j = block_end(t, i) if lines and i >= 0 else -1
     if j < 0:
-        return t, []
+        return t, False
     k = t.rfind("\n", 0, j) + 1  # start of the line holding the closing paren of (network ...)
     if t[k:j].strip():  # the paren shares its line with content: insert right before it
-        return t[:j] + "\n" + "".join(lines) + "  " + t[j:], done
-    return t[:k] + "".join(lines) + t[k:], done
+        return t[:j] + "\n" + "".join(lines) + "  " + t[j:], True
+    return t[:k] + "".join(lines) + t[k:], True
+
+
+MM_PER_MIL = 0.0254
+
+
+def declare_pairs(t, spec, class_names):
+    """Each floorplan "diff_pairs" entry as a pair declaration in the network scope (DSN unit: mil):
+
+        (pair <name> (nets "P" "N") (gap <gap_mil>) (max_skew <max_skew_mm in mil>))
+
+    gap / max_skew only when the entry has gap_mil / max_skew_mm; max_skew not for "speed": "fs" / "slow" entries. Our Freerouting fork (branch free-router)
+    registers the pair: a gap turns on pulling the legs together for that pair, a max skew turns on length
+    matching to it. Upstream Freerouting skips the unknown (pair ...) scope (same SES as without it).
+    """
+    lines, done, names = [], [], set()
+    for dp in spec.get("diff_pairs") or []:
+        p, n = dp.get("p"), dp.get("n")
+        if p not in class_names or n not in class_names or p == n:
+            continue
+        name = re.sub(r"[^A-Za-z0-9_.+-]", "_", str(dp.get("name") or f"{p}__{n}"))
+        base, k = name, 2
+        while name in names:
+            name, k = f"{base}_{k}", k + 1
+        names.add(name)
+        rule = f'    (pair {name} (nets "{p}" "{n}")'
+        if dp.get("gap_mil") is not None:
+            rule += f" (gap {float(dp['gap_mil']):g})"
+        # length matching only for high-speed pairs: old floorplans may carry the 10 mm budget of fs / slow pairs
+        if dp.get("max_skew_mm") is not None and dp.get("speed", "hs") == "hs":
+            rule += f" (max_skew {round(float(dp['max_skew_mm']) / MM_PER_MIL, 2):g})"
+        lines.append(rule + ")\n")
+        done.append(f"{p}/{n}")
+    t, ok = insert_in_network(t, lines)
+    return t, done if ok else []
 
 
 def main(src, dst, spec_path, planes=None):
@@ -199,8 +240,10 @@ def main(src, dst, spec_path, planes=None):
     print(f"planes: {', '.join(planes) or 'none'}")
     if spec.get("diff_pairs"):
         t, gaps = apply_diff_pairs(t, spec, class_names)
+        t, declared = declare_pairs(t, spec, class_names)
         widths = ", ".join(f"{k} {v}" for k, v in pair_w.items())
-        print(f"diff pairs: width {widths or 'none'}; P-N gap {', '.join(gaps) or 'none'}")
+        print(f"diff pairs: width {widths or 'none'}; P-N gap {', '.join(gaps) or 'none'}; "
+              f"declared {', '.join(declared) or 'none'}")
     open(dst, "w", encoding="utf-8", newline="\n").write(t)
 
 
