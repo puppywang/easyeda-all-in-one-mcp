@@ -1655,7 +1655,7 @@ const routeOpts = {
     "multi-core machine. autoroute/explore rank the runs with the free-router score, route_dsn by unrouted / violations / vias"),
   routerParams: z.record(z.union([z.string(), z.number(), z.boolean()])).optional().describe("extra Freerouting 2.6 settings, " +
     "passed as --router.<key>=<value>, e.g. {\"scoring.via_costs\": 50, \"autorouter.priority_net_classes\": \"USB_DP,USB_DM\"} " +
-    "(dsn_prep gives every net its own class). Defaults: scoring.default_undesired_direction_trace_cost=1.25; floorplan.json " +
+    "(dsn_prep gives every net its own class). Defaults: scoring.default_undesired_direction_trace_cost=1.25, automatic_neckdown=false; floorplan.json " +
     "\"router_params\" applies first"),
 };
 

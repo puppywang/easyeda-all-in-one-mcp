@@ -33,7 +33,9 @@ function legacyWarnings() {
 // Freerouting settings applied unless the floorplan ("router_params") or the call ("routerParams") overrides them.
 // Chosen on the free-router benchmark (RC4 / H723, 4-layer with planes, 2026-12-08): a cheaper wrong-way direction
 // gave 16-18 % fewer signal vias and 3-5 % less wire than the default 2.5, over several routing orders.
-export const FREEROUTING_DEFAULTS = { "scoring.default_undesired_direction_trace_cost": 1.25 };
+// automatic_neckdown off: it narrowed traces near small pins to 3 mil (below the fab minimum), and set_widths then
+// widened them back to the net rule, which broke pad clearance in DRC. Off cost nothing measurable on the benchmark.
+export const FREEROUTING_DEFAULTS = { "scoring.default_undesired_direction_trace_cost": 1.25, automatic_neckdown: false };
 const SEED_KEY = "autorouter.item_order_seed";
 
 function routerParamArgs(params) {

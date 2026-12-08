@@ -51,6 +51,7 @@
     - 结果里的 `runs` 列出每一次的数据。
   - Freerouting 参数：默认 `scoring.default_undesired_direction_trace_cost=1.25`（Freerouting 自带的默认值为 2.5）。
     - 在 free-router 评测集（RC4 / H723，4 层带平面）上，换了多种布线顺序都比 2.5 少 16–18% 信号过孔、线长短 3–5%。
+    - 默认关掉 `automatic_neckdown`。开着时 Freerouting 会把小引脚附近的线收窄到 3 mil，低于嘉立创的最小线宽；导入后线宽又被改回网络规则，会撞上相邻焊盘，DRC 报间距错误。关掉后评测分数没有可测的变化。
     - 可用 `floorplan.json` 的 `"router_params"` 或调用参数 `routerParams` 覆盖或追加，例如 `{"autorouter.priority_net_classes": "USB_DP,USB_DM"}` 让关键网络先布、不被拆线（`dsn_prep.py` 给每个网络单独建了同名网络类）。
     - 可用的设置见 Freerouting 的 [settings.md](https://github.com/freerouting/freerouting/blob/v2.6.0/docs/settings.md)。
 - **可选（使用 `pcb_flow_analyze` 布局反馈、`pcb_flow_optimize` / `pcb_flow_verify_moves` 布局优化与验证，以及 `seeds` 多次试布打分时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
