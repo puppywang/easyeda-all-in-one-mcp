@@ -5,7 +5,9 @@
 // floorplan.json keys: board_half, edge_margin, clearance, barrier[x0,x1] (optional isolation strip),
 //   bus_nets (nets of the left domain), fixed {des:{x,y,rot}}, weights, t_start, t_end,
 //   net_rules {default|<net>: {width, clearance}}, pours [{net, x0, x1}],
-//   stitch [{net, x_range, count, min_spacing}], silk {pin_label_connector}
+//   stitch [{net, x_range, count, min_spacing}], silk {pin_label_connector},
+//   constraints [...] (accepted free-router rules: near / orient / keepout / reserve_channel / diff_pair / plane_fanout),
+//   optimize {lock, free} (parts pcb_flow_optimize must not / may move)
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { cpus } from "node:os";
@@ -499,6 +501,8 @@ export function makeFlow({ evalFn, cdpSend }) {
       }
       if (!whatif) args.push("--no-whatif");
       if (!render) args.push("--no-render");
+      // moves verified with Freerouting (pcb_flow_optimize / pcb_flow_verify_moves) that did not help are not re-suggested
+      if (existsSync(w(dir, "history.json"))) args.push("--history", w(dir, "history.json"));
       const brief = JSON.parse(freeRouter(args, timeoutSec));
       const res = { ...brief, summary: readFileSync(brief.files.summary, "utf-8"), schSnapshot, schematic: sch || null };
       const base = compareTo === "previous" ? previous : compareTo;
@@ -518,7 +522,8 @@ export function makeFlow({ evalFn, cdpSend }) {
     async optimize(dir, { refresh = true, iters, chains, maxMoves, finalists, seeds, lock, moveUi, timeoutSec = 1800 } = {}) {
       const raw = await snapshotForRouting(dir, refresh);
       const outDir = join(w(dir, "optimize"), stampNow());
-      const args = ["optimize", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir];
+      const args = ["optimize", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir,
+        "--history", w(dir, "history.json")];
       const opt = { "--iters": iters, "--chains": chains, "--max-moves": maxMoves, "--finalists": finalists, "--seeds": seeds };
       for (const [k, v] of Object.entries(opt)) if (v != null) args.push(k, String(v));
       if (lock?.length) args.push("--lock", ...lock);
@@ -541,10 +546,24 @@ export function makeFlow({ evalFn, cdpSend }) {
         return f;
       });
       const args = ["verify", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir,
-        "--moves", ...files];
+        "--history", w(dir, "history.json"), "--moves", ...files];
       if (seeds != null) args.push("--seeds", String(seeds));
       await freeRouterAsync(args, timeoutSec);
       return optimizeResult(outDir);
+    },
+
+    // Persist rules the analyser proposed (rules_proposed ids R1.. or whole types) into floorplan.json "constraints"
+    // (free-router keeps a .bak). free-router's analyser and optimiser then enforce them; placer.py does not read them.
+    async acceptRules(dir, { ids, types, report, dryRun = false } = {}) {
+      if (!ids?.length && !types?.length) throw new Error("give ids (e.g. ['R1','R3']) or types (e.g. ['near'])");
+      const latest = join(w(dir, "analysis"), "latest.txt");
+      const rep = report || (existsSync(latest) ? readFileSync(latest, "utf-8").trim() : null);
+      if (!rep) throw new Error("no analysis run yet: run pcb_flow_analyze first or pass report");
+      const args = ["rules", "accept", "--report", rep, "--floorplan", join(dir, "floorplan.json"), "--json"];
+      if (ids?.length) args.push("--ids", ...ids);
+      if (types?.length) args.push("--type", ...types);
+      if (dryRun) args.push("--dry-run");
+      return JSON.parse(freeRouter(args, 60));
     },
 
     // Move components by designator (x, y, rot as reported by pcb_flow_analyze suggestions). Like

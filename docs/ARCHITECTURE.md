@@ -17,4 +17,6 @@
    - `pcb_flow_analyze` 从编辑器快照 `board.json`、`tracks.json` 和 DSN，调用独立的 free-router 分析器，返回拥塞、飞线交叉、扇出带阻塞、退耦/晶振距离、差分对质量等问题。每条问题带区域、网络、责任器件和原因，附带在副本上验证过收益的移动建议，以及可写回 `floorplan.json` 的布局规则；
    - 传入 `moves` 时只离线试算，不写编辑器；传入 `compareTo: "previous"` 时附上与上一轮真实板状态的差异。agent 采纳建议后用 `pcb_flow_apply_moves` 写回，再重新布线、分析，循环迭代。
    - `pcb_flow_optimize` 无界面地搜索更好的布局：先在快速代理指标上做模拟退火（去耦、晶振、TVS、电感、差分串联元件不许离得更远，连接器、按键、LED 不动），再用全局布线粗筛，最后把原布局和前几名用 Freerouting 多种子实际布线比较，超过噪声阈值才算更好。返回总体最好和改动最少（默认不超过 8 个器件）两份移动清单，不写编辑器。
+   - `pcb_flow_accept_rules` 把分析器提出的规则（按编号或类型）写进 `floorplan.json` 的 `constraints`。之后分析器会把违反它们的情况报成 `constraint` 问题、丢掉会违反它们的移动建议，优化器也不会让它们变差。`placer.py` 不读这些约束。
+   - 优化和验证把移动数不多的候选的结论记到 `work/history.json`，下一轮 `pcb_flow_analyze` 不再推荐试过没用的移动。
    - `pcb_flow_verify_moves` 只做最后一步：把给定的移动集合和原布局一起用 Freerouting 多种子布线比较。分析器的建议在 RC4 板上实测会让布线变差，应用前宜先这样验证。

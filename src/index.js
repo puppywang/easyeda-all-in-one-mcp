@@ -1810,6 +1810,21 @@ server.registerTool("pcb_flow_verify_moves", {
   } catch (e) { return text({ error: e.message }); }
 });
 
+flowTool("pcb_flow_accept_rules", "Accept proposed placement rules (free-router constraints)",
+  "Copy rules from the latest pcb_flow_analyze report (rules_proposed, ids R1, R2 ...) into floorplan.json \"constraints\" " +
+  "(a .bak is written first; duplicates of accepted rules are skipped). From then on pcb_flow_analyze reports violations as " +
+  "`constraint` issues and drops move suggestions that would break them, and pcb_flow_optimize never makes them worse. " +
+  "dryRun=true only lists what would be added.",
+  {
+    workDir,
+    ids: z.array(z.string()).optional().describe("rule ids from rules_proposed, e.g. ['R1','R4']"),
+    types: z.array(z.enum(["near", "orient", "keepout", "reserve_channel", "diff_pair", "plane_fanout"])).optional()
+      .describe("accept every proposed rule of these types"),
+    report: z.string().optional().describe("analysis run dir or report.json (default: the latest real-board analysis)"),
+    dryRun: z.boolean().optional(),
+  },
+  ({ workDir, ...o }) => flow.acceptRules(workDir, o));
+
 flowTool("pcb_flow_native_autoroute", "Autoroute using the EasyEDA Pro built-in engine",
   "Run EasyEDA Pro V4.1+ pcb_Document.startAutoRouting (ultraFast in-browser or balanced/quality server job) and poll until done.",
   {
