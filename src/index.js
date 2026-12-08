@@ -12,6 +12,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { makeFlow } from "../pcb-flow/flow.mjs";
 import { sharedEditor } from "./shared-editor.mjs";
+import { makePageJobs, sleep } from "./page-jobs.mjs";
 const sharedTab = process.env.EASYEDA_CHROME_TABS_MCP ? sharedEditor(process.env.EASYEDA_CHROME_TABS_MCP) : null;
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -219,8 +220,8 @@ async function reopenForKind(kind) {
   let target = kind === "pcb" ? lastPcb : lastSchPage;
   if (!target) { try { const d = await resolveProjectDocs(); target = kind === "pcb" ? d.pcbs[0] : d.schPages[0]; } catch {} }
   if (!target) return false;
-  await edaCallRaw("dmt_EditorControl", "openDocument", [target]);
-  await new Promise((z) => setTimeout(z, 350));
+  try { await openDocumentWait(target, { timeoutMs: 30000 }); } catch { return false; } // keep the caller's original error
+  await sleep(350);
   return true;
 }
 // Run fn(); if it returns an in-page {__error}, re-open the kind's doc and retry once.
@@ -231,6 +232,22 @@ async function withDocRetry(kind, fn) {
   }
   return r;
 }
+
+// ---- Slow editor operations (opening a document, importChanges) run as polled page jobs: see page-jobs.mjs.
+const { pollPageJob, pageJobPending, runPageJob } = makePageJobs((src) => cdpEval(src));
+
+// Open a schematic page / PCB and wait until EasyEDA reports it open. Returns { value, joined, seconds }.
+async function openDocumentWait(uuid, { timeoutMs = 45000, context = "" } = {}) {
+  return await runPageJob(`open:${uuid}`, `(r) => r.dmt_EditorControl.openDocument(${JSON.stringify(uuid)})`,
+    { timeoutMs, what: `opening document ${uuid}`, context });
+}
+
+// uuid of the current project's (first) PCB, or null.
+async function currentPcbUuid() {
+  const { pcbs } = await resolveProjectDocs();
+  return pcbs[0] || null;
+}
+
 // eda.* call with auto doc-retry inferred from the namespace prefix (sch_/pcb_).
 async function edaCall(namespace, method, args = []) {
   const kind = namespace.startsWith("pcb_") ? "pcb" : namespace.startsWith("sch_") ? "sch" : null;
@@ -341,9 +358,17 @@ server.registerTool(
   }
 );
 
-server.registerTool("open_document", { title: "Open a document (schematic page / PCB)", description: "dmt_EditorControl.openDocument(documentUuid)",
-  inputSchema: { documentUuid: z.string() } },
-  async ({ documentUuid }) => { const res = await edaCall("dmt_EditorControl", "openDocument", [documentUuid]); await rememberOpenedDoc(documentUuid); return text(unwrap(res)); });
+server.registerTool("open_document", { title: "Open a document (schematic page / PCB)",
+  description: "dmt_EditorControl.openDocument(documentUuid), waiting until the editor reports it open. The first open of a new " +
+    "project's PCB can take tens of seconds; past timeoutMs the call fails with 'still running' while the editor keeps " +
+    "loading, and calling it again joins that open instead of starting another.",
+  inputSchema: { documentUuid: z.string(),
+    timeoutMs: z.number().optional().describe("how long to wait for the document to open (default 45000 ms)") } },
+  async ({ documentUuid, timeoutMs }) => {
+    const res = await openDocumentWait(documentUuid, { timeoutMs: timeoutMs ?? 45000 });
+    await rememberOpenedDoc(documentUuid);
+    return text(res.value);
+  });
 
 // Library
 server.registerTool("lib_get_by_lcsc", { title: "Resolve devices by LCSC id", description: "lib_Device.getByLcscIds([...]) -> device descriptors (uuid, libraryUuid, symbol/footprint).",
@@ -352,7 +377,8 @@ server.registerTool("lib_get_by_lcsc", { title: "Resolve devices by LCSC id", de
 
 server.registerTool("lib_inspect_pinout", {
   title: "Inspect exact symbol pinout & polarity from library",
-  description: "Fetch a device by LCSC ID, unpack its .elibu symbol file in-browser, and return exact pins (num, name, x, y, rot, type), footprint, manufacturer, datasheet, and diode/LED polarity hint.",
+  description: "Fetch a device by LCSC ID, unpack its .elibu symbol file in-browser, and return exact pins (num, name, x, y, rot, type), footprint, manufacturer, datasheet, and diode/LED polarity hint. diodeHint {anodePin, cathodePin, source} comes from the symbol's triangle (source 'symbol') " +
+    "or, failing that, from pin names such as +/-, A/K, Anode/Cathode (source 'pinName'); null when neither identifies the polarity.",
   inputSchema: { lcsc: z.string() },
 }, async ({ lcsc }) => {
   const src = `async () => {
@@ -406,8 +432,15 @@ server.registerTool("lib_inspect_pinout", {
             const tipLeft = leftCnt < rightCnt;
             const kSide = tipLeft ? Math.min(...xs) : Math.max(...xs);
             const kPin = pins.find(p => p.x === kSide), aPin = pins.find(p => p.x !== kSide);
-            if (kPin && aPin) diodeHint = { cathodePin: kPin.num, anodePin: aPin.num };
+            if (kPin && aPin) diodeHint = { cathodePin: kPin.num, anodePin: aPin.num, source: "symbol" };
           }
+        }
+        // no triangle found (e.g. LED symbols drawn with other shapes): fall back to the pin names (+/- , A/K, Anode/Cathode)
+        if (!diodeHint) {
+          const isA = (n) => /^(\\+|A|AN|ANODE)$/i.test(String(n || "").trim());
+          const isK = (n) => /^(-|K|C|KA|CATHODE)$/i.test(String(n || "").trim());
+          const aPin = pins.find(p => isA(p.name)), kPin = pins.find(p => isK(p.name));
+          if (aPin && kPin && aPin !== kPin) diodeHint = { cathodePin: kPin.num, anodePin: aPin.num, source: "pinName" };
         }
       }
       return {
@@ -1256,79 +1289,87 @@ server.registerTool("sch_run_drc", {
 
 server.registerTool("sch_update_to_pcb", {
   title: "Update schematic changes to PCB (headless with UI confirmation handling)",
-  description: "Saves the active schematic, opens the project's PCB, calls pcb_Document.importChanges(), auto-clicks the '应用修改 / Apply Changes' modal confirmation if shown, waits for pads to load, saves the PCB, and returns pad/net summary.",
+  description: "Saves the active schematic, opens the project's PCB, calls pcb_Document.importChanges(), auto-clicks the " +
+    "'应用修改 / Apply Changes' modal confirmation if shown, waits for pads to load, saves the PCB, and returns pad/net summary. " +
+    "Opening the PCB and the import each wait up to openTimeoutMs; past that the call fails with 'still running' while the " +
+    "editor keeps working (the first open of a new project's PCB can take tens of seconds). Calling the tool again then " +
+    "joins the pending open / import instead of starting it twice, so a repeat call never imports twice.",
   inputSchema: {
     autoConfirm: z.boolean().optional(),
-    waitMs: z.number().optional(),
+    waitMs: z.number().optional().describe("after the import, wait up to this long for the pad count to settle (default 3500 ms); not a timeout"),
+    openTimeoutMs: z.number().optional().describe("how long to wait for the PCB to open, and again for importChanges (default 45000 ms each)"),
   },
-}, async ({ autoConfirm, waitMs } = {}) => {
+}, async ({ autoConfirm, waitMs, openTimeoutMs } = {}) => {
   const doConfirm = autoConfirm !== false;
   const settleMs = waitMs ?? 3500;
-  await edaCall("sch_Document", "save", []);
-  const info = unwrap(await edaCall("dmt_Project", "getCurrentProjectInfo"));
-  let pcbUuid = null;
-  for (const b of (info?.data || [])) {
-    if (b?.pcb?.uuid) { pcbUuid = b.pcb.uuid; break; }
-  }
+  const budget = openTimeoutMs ?? 45000;
+  const pcbUuid = await currentPcbUuid();
   if (!pcbUuid) throw new Error("No PCB document found in current project");
-  await edaCall("dmt_EditorControl", "openDocument", [pcbUuid]);
-  await rememberOpenedDoc(pcbUuid);
-  await new Promise(z => setTimeout(z, 800));
-  const importRes = unwrap(await edaCall("pcb_Document", "importChanges", []));
-  const confirmSrc = `async () => {
+  const key = `import:${pcbUuid}`;
+  // An earlier call timed out with the import still running: join it. Saving the schematic first would switch the
+  // editor back to the schematic in the middle of that import.
+  if (!(await pageJobPending(key))) await edaCall("sch_Document", "save", []);
+  const opened = await openDocumentWait(pcbUuid, { timeoutMs: budget,
+    context: "sch_update_to_pcb: the schematic is saved, nothing has been imported yet. " });
+  lastPcb = pcbUuid;
+  await sleep(800);
+  // The confirmation modal is clicked from the poll loop, so it works whichever comes first: importChanges
+  // resolving or the modal appearing.
+  const clickApply = doConfirm ? `(r, job) => {
+    if (!job || job.flags.confirmed) return;
+    const b = [...document.querySelectorAll('button')].find(b => b.offsetParent !== null &&
+      /^(应用修改|Apply Changes|确认|确定)$/.test((b.innerText || "").trim()));
+    if (b) { b.click(); job.flags.confirmed = true; }
+  }` : undefined;
+  const imp =await runPageJob(key, "(r) => r.pcb_Document.importChanges()", { timeoutMs: budget, stepSrc: clickApply,
+    what: "pcb_Document.importChanges()", context: "sch_update_to_pcb: the PCB is open. " });
+  let modalConfirmed = !!imp.flags.confirmed;
+  if (doConfirm && !modalConfirmed) { // the modal usually appears just after importChanges resolves
+    const s = await pollPageJob(key, { timeoutMs: 3000, intervalMs: 200, stepSrc: clickApply, until: (x) => !!x.flags?.confirmed });
+    modalConfirmed = !!s.flags?.confirmed;
+  }
+  const padCount = async () => unwrap(await cdpEval(`async () => ({ __ok: true,
+    result: ((await window._EXTAPI_ROOT_.pcb_PrimitivePad.getAll().catch(() => [])) || []).length })`));
+  const t0 = Date.now();
+  let prev = -1;
+  while (Date.now() - t0 < settleMs) { // sleep in Node: page timers are throttled in a background tab
+    await sleep(500);
+    const n = await padCount();
+    if (n > 0 && n === prev) break;
+    prev = n;
+  }
+  const summary = unwrap(await cdpEval(`async () => {
     const r = window._EXTAPI_ROOT_;
-    const sleep = (ms) => new Promise(z => setTimeout(z, ms));
-    let modalConfirmed = false;
-    if (${doConfirm}) {
-      for (let i = 0; i < 15; i++) {
-        const btns = [...document.querySelectorAll('.lc_modal_dialog_box_5wCN6 button, [class*="lc_modal_dialog"] button, [role="dialog"] button, button')];
-        const applyBtn = btns.find(b => b.offsetParent !== null && /^(应用修改|Apply Changes|确认|确定)$/.test((b.innerText || "").trim()));
-        if (applyBtn) {
-          applyBtn.click();
-          modalConfirmed = true;
-          break;
-        }
-        await sleep(200);
-      }
-    }
-    const t0 = Date.now();
-    let prev = -1, pads = [];
-    while (Date.now() - t0 < ${settleMs}) {
-      await sleep(500);
-      pads = (await r.pcb_PrimitivePad.getAll().catch(() => [])) || [];
-      if (pads.length > 0 && pads.length === prev) break;
-      prev = pads.length;
-    }
+    const pads = (await r.pcb_PrimitivePad.getAll().catch(() => [])) || [];
     const comps = (await r.pcb_PrimitiveComponent.getAll().catch(() => [])) || [];
     const cnt = {}; let un = 0;
     for (const p of pads) { if (p.net) cnt[p.net] = (cnt[p.net] || 0) + 1; else un++; }
     const saved = await r.pcb_Document.save().catch(() => false);
-    return {
-      __ok: true,
-      result: {
-        pcbUuid: ${JSON.stringify(pcbUuid)},
-        importReturned: ${JSON.stringify(importRes)},
-        modalConfirmed,
-        pcbComps: comps.length,
-        totalPads: pads.length,
-        nets: Object.keys(cnt).length,
-        unconnectedPads: un,
-        saved: saved === true,
-      }
-    };
-  }`;
-  return text(unwrap(await cdpEval(confirmSrc)));
+    return { __ok: true, result: { pcbComps: comps.length, totalPads: pads.length, nets: Object.keys(cnt).length,
+      unconnectedPads: un, saved: saved === true } };
+  }`));
+  return text({
+    pcbUuid,
+    importReturned: imp.value,
+    modalConfirmed,
+    ...summary,
+    seconds: { openPcb: opened.seconds, importChanges: imp.seconds },
+    ...(opened.joined || imp.joined ? { joinedPending: { open: opened.joined, import: imp.joined } } : {}),
+  });
 });
 
 server.registerTool("pcb_net_summary", { title: "PCB net summary (connectivity ground-truth)", description: "Opens the project's PCB, then counts pads per net via pcb_PrimitivePad.getAll(). Best way to verify schematic connectivity after 'update to PCB'.", inputSchema: {} },
   async () => {
+    const pcbUuid = await currentPcbUuid();
+    if (pcbUuid) {
+      await openDocumentWait(pcbUuid, { context: "pcb_net_summary: " });
+      lastPcb = pcbUuid;
+      await sleep(700);
+    }
     const src = `async () => { const r=window._EXTAPI_ROOT_; try {
-      const proj=await r.dmt_Project.getCurrentProjectInfo();
-      let pcbUuid=null; for(const b of (proj.data||[])){ if(b.pcb&&b.pcb.uuid){ pcbUuid=b.pcb.uuid; break; } }
-      if(pcbUuid){ await r.dmt_EditorControl.openDocument(pcbUuid); await new Promise(z=>setTimeout(z,700)); }
       const pads=await r.pcb_PrimitivePad.getAll(); const a=Array.isArray(pads)?pads:[]; const cnt={}; let un=0;
       for(const p of a){ if(p.net) cnt[p.net]=(cnt[p.net]||0)+1; else un++; }
-      return {__ok:true,result:{pcbUuid, nets:Object.keys(cnt).length, padsByNet:cnt, totalPads:a.length, unconnectedPads:un}};
+      return {__ok:true,result:{pcbUuid:${JSON.stringify(pcbUuid)}, nets:Object.keys(cnt).length, padsByNet:cnt, totalPads:a.length, unconnectedPads:un}};
     } catch(e){ return {__error:e.name+": "+e.message}; } }`;
     return text(unwrap(await cdpEval(src)));
   }
@@ -1621,7 +1662,7 @@ server.registerTool("inventory_check_bom", {
 // Coarse steps instead of primitive-by-primitive drawing: the SA placer and the autorouter solve geometry,
 // the editor only receives finished results. Each step works in `workDir` (must hold floorplan.json).
 const flow = makeFlow({ evalFn: (src) => cdpEval(src), cdpSend: async (m, p) => send(await getConn(), m, p) });
-const workDir = z.string().describe("board work directory containing floorplan.json; outputs go to <workDir>/work/");
+const workDir = z.string().describe("board work directory holding floorplan.json (written with defaults from the board outline if missing); outputs go to <workDir>/work/");
 const flowTool = (name, title, description, inputSchema, fn) =>
   server.registerTool(name, { title, description, inputSchema }, async (a) => {
     try { return text(await fn(a)); } catch (e) { return text({ error: e.message }); }
@@ -1632,13 +1673,16 @@ flowTool("pcb_flow_read_board", "Snapshot PCB components",
   { workDir }, ({ workDir }) => flow.readBoard(workDir));
 
 flowTool("pcb_flow_place_optimize", "Optimise placement (simulated annealing)",
-  "Run the isolation-aware SA placer on board.json + floorplan.json for several seeds. Cost = HPWL + ratsnest crossings, " +
-  "hard limits for overlap, board edge and domain side of the barrier. Writes work/candidates.json; returns top candidates' costs. Does NOT touch the editor.",
+  "Re-read work/board.json from the PCB, then run the isolation-aware SA placer on it + floorplan.json for several seeds. Cost = HPWL + ratsnest crossings, " +
+  "hard limits for overlap, board edge and domain side of the barrier. Writes work/candidates.json; returns top candidates' costs. Moves nothing in the editor. " +
+  "If floorplan.json is missing, a default one is written from the board outline and returned as floorplanCreated; if board.json cannot be re-read, " +
+  "the existing one is used and a warning says so (with either, the result is { floorplanCreated?, warning?, candidates }).",
   { workDir, seeds: z.number().optional(), iters: z.number().optional(), top: z.number().optional() },
   ({ workDir, ...o }) => flow.placeOptimize(workDir, o));
 
 flowTool("pcb_flow_apply_placement", "Apply a placement candidate",
-  "Delete all tracks/vias/pours, then move components to candidate `seed` from work/candidates.json.",
+  "Delete all tracks/vias/pours, then move components to candidate `seed` from work/candidates.json, and re-read work/board.json " +
+  "so it holds the new placement (returned as board).",
   { workDir, seed: z.number() }, ({ workDir, seed }) => flow.applyPlacement(workDir, seed));
 
 const engine = z.enum(["freerouting", "fastroute", "freerouting-cli"]).optional()
@@ -1678,8 +1722,12 @@ flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "Export Specctra DSN, inject floorplan net_rules, barrier keepout and the pours as planes (floorplan dsn_planes: solid | shared | off), " +
   "run the autorouter headless, import the SES and re-apply net widths. " +
   "Returns unrouted count, vias, clearance violations; with seeds > 1 (or score=true) also the free-router quality score " +
-  "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score.",
+  "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score. " +
+  "Importing first deletes the existing copper tracks/arcs and all vias (the router routed the board from scratch, so its result " +
+  "replaces them; pours, outline and silkscreen stay), so calling it again re-routes instead of stacking copper. " +
+  "imported.cleared counts what was removed. Re-run pcb_flow_stitch / pcb_flow_pours afterwards if you used them.",
   { workDir, doImport: z.boolean().optional(),
+    keepExisting: z.boolean().optional().describe("true = import on top of the existing tracks/vias without deleting them (default false)"),
     score: z.boolean().optional().describe("score a single run with free-router too (needs free-router; reads the board first)"),
     ...routeOpts },
   ({ workDir, ...o }) => flow.autoroute(workDir, o));
@@ -1709,7 +1757,9 @@ flowTool("pcb_flow_stitch", "Add stitching vias",
   "then rebuild the pours so they clear the new vias.",
   { workDir }, ({ workDir }) => flow.stitch(workDir));
 
-flowTool("pcb_flow_drc", "DRC summary", "Run pcb_Drc.check and return error categories with counts and example messages.",
+flowTool("pcb_flow_drc", "DRC summary", "Run pcb_Drc.check and return error categories with counts and up to 3 example messages each, with the real values filled in: " +
+  "objects (type, net, id), actual vs required distance, position in mil, layer and the primitive ids, " +
+  "e.g. 'Track(+5V): e188 to Slot Region: e1e40 distance is 0.5mil, should be >= 11.8mil @ (-397.2, 51.4) mil, Top Layer [ids …]'.",
   {}, () => flow.drc());
 
 flowTool("pcb_flow_metrics", "Routing metrics", "Track segments, length per layer (mm), width histogram, vias per net.",

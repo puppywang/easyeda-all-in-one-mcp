@@ -10,7 +10,8 @@
   "scripts": {
     "start": "node src/index.js",
     "test:case1": "node examples/case1-inventory-offline/run.mjs",
-    "test:case3": "node examples/case3-minimal-usbc-led/run.mjs"
+    "test:case3": "node examples/case3-minimal-usbc-led/run.mjs",
+    "test:unit": "node --test \"test/*.test.mjs\""
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
