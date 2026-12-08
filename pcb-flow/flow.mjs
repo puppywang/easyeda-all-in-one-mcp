@@ -13,7 +13,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { cpus } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureRouter, routerName, routerStatus, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
+import { ensureRouter, routerName, routerStatus, routerUserData, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -35,7 +35,9 @@ function legacyWarnings() {
 // gave 16-18 % fewer signal vias and 3-5 % less wire than the default 2.5, over several routing orders.
 // automatic_neckdown off: it narrowed traces near small pins to 3 mil (below the fab minimum), and set_widths then
 // widened them back to the net rule, which broke pad clearance in DRC. Off cost nothing measurable on the benchmark.
-export const FREEROUTING_DEFAULTS = { "scoring.default_undesired_direction_trace_cost": 1.25, automatic_neckdown: false };
+// fanout / max_threads: Freerouting would otherwise take them from the user's freerouting.json (fanout is on by default)
+export const FREEROUTING_DEFAULTS = { "scoring.default_undesired_direction_trace_cost": 1.25, automatic_neckdown: false,
+  "fanout.enabled": false, max_threads: 1 };
 const SEED_KEY = "autorouter.item_order_seed";
 
 function routerParamArgs(params) {
@@ -68,7 +70,7 @@ function spawnAsync(exe, args, { timeoutMs, env }) {
 async function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, optimize = true, params = {}, optimizerThreads = 16 }) {
   // the router gets the time budget itself and writes its best result; the hard kill is only a backstop
   const opts = { timeoutMs: (timeoutSec + 30) * 1000,
-    env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true" } };
+    env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true", FREEROUTING__USER_DATA_PATH: routerUserData() } };
   const budget = Math.max(10, timeoutSec - 5);
   let p, st = {};
   if (name === "fastroute") {

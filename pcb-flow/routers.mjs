@@ -75,6 +75,15 @@ function findExe(dir, exeName, depth = 3) {
   return null;
 }
 
+/** Freerouting's user data folder for pcb-flow runs (FREEROUTING__USER_DATA_PATH, default <routers dir>/freerouting-userdata).
+ *  Kept apart from the user's own (%APPDATA%/freerouting): a build with another version string re-saves the
+ *  freerouting.json it finds there and drops its router settings, which changes every later run of any build. */
+export function routerUserData() {
+  const p = process.env.FREEROUTING__USER_DATA_PATH || join(routersDir(), "freerouting-userdata");
+  mkdirSync(p, { recursive: true });
+  return p;
+}
+
 /** A local build installed with installLocal: { version, sha256, from, installed, path, dir } or null. */
 export function localBuild(name) {
   const dir = join(routersDir(), `${name}-local`);
@@ -162,7 +171,8 @@ async function install(name) {
 export function probeVersion(exe) {
   const p = spawnSync(exe, ["--help", "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true"],
     { encoding: "utf-8", timeout: 60 * 1000, killSignal: "SIGKILL", windowsHide: true,
-      env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true" } });
+      env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true",
+        FREEROUTING__USER_DATA_PATH: routerUserData() } });
   const m = ((p.stdout || "") + (p.stderr || "")).match(/Freerouting CLI v(\S+)[^\r\n]*?(?:free-router fork (\S+))?\s*$/m);
   return m ? (m[2] ? `${m[1]}-${m[2]}` : m[1]) : null;
 }
