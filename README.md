@@ -11,7 +11,7 @@
 ```text
 ┌──────────────────────┐   stdio JSON-RPC   ┌─────────────────────────────────────┐
 │ Claude Code / Codex  │ ◄────────────────► │      easyeda-all-in-one-mcp         │
-│ Antigravity / Client │     (51 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
+│ Antigravity / Client │     (54 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
 └──────────────────────┘                    │  ├─ inventory/   (立创订单 & 现货库) │
                                             │  └─ pcb-flow/    (SA布局 + 布线引擎) │
                                             └─────────┬─────────────────┬─────────┘
@@ -27,10 +27,10 @@
 1. **双通道零插件直连**：支持 `--remote-debugging-port=9222` CDP 与无调试端口的 `chrome-tabs` 共享标签页直连网页主世界 `eda.*` API，免除 8787 WS 单端口抢占问题。
 2. **个人库存协同选型**：直连立创订单同步器（`inventory_sync` / `inventory_search` / `inventory_check_bom`），内置电子参数单位归一化（如 `22R ↔ 22Ω`、`4.7k ↔ 4.7kΩ`、`100nF ↔ 0.1uF`），优先复用手头已有元器件与标注 `SO` 发货盒号。
 3. **原理图防坑与批处理**：
-   - `lib_inspect_pinout`：在线解包 `.elibu` 符号 ZIP 并通过二极管三角形图元方向自动识别阴/阳极脚位；
+   - `lib_inspect_pinout`：在线解包 `.elibu` 符号 ZIP 并通过二极管三角形图元方向自动识别阴/阳极脚位，符号里没有三角形时按引脚名（`+`/`-`、`A`/`K`、`Anode`/`Cathode`）判定，`diodeHint.source` 注明依据；
    - `sch_wire_batch`、`sch_connect_pins` & `sch_draw_section`：支持正交点对点直连、共享电源/地轨（双遍同网去重 + T 型交汇拆分）、显式 `rotation`/`mirror` 与朝左 `NetPort` 自动 `180°` 正字排布、`showWireNet` 控制、步长为 `4` 的合并导线包围盒防重影/邻脚碰撞预检，兼顾“零短路”与“人类可读的模块化图纸”；
    - `sch_build_netlist` & 结构化 `sch_run_drc`：绕过原生返回空的接口，直接由图元重建网表，并返回带 `rule / type / samples` 的 DRC 摘要；
-   - `sch_update_to_pcb`：自动触发 `importChanges` 并点击「确认导入信息 → 应用修改」模态弹窗，完成无头转 PCB 与保存。
+   - `sch_update_to_pcb`：自动触发 `importChanges` 并点击「确认导入信息 → 应用修改」模态弹窗，完成无头转 PCB 与保存。打开 PCB 和导入都在页面里作为后台任务运行，由服务端短轮询等待（每步默认最多 45 s，`openTimeoutMs` 可调）。新工程第一次打开 PCB 可能要几十秒，超时时返回“仍在进行”的明确说明，编辑器继续加载；再次调用会接上同一个任务，不会重复打开或重复导入。`open_document` 同样如此。
 4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 倒角板框、网络类、差分对及 V4.1 差分对长度容差激活（`overwriteCurrentRuleConfiguration`）；`pcb-flow` 包含 `apply_place.js` 按位号优先对齐防同封装互换、`dsn_prep.py` 无网络 NPTH/槽孔焊盘安全外扩、`silk_placer.py` 动态读取 DSN 边界中心供 `stitch.py`/丝印避让，以及内置的 Freerouting 2.6 自动布线（首次使用自动下载并校验，DSN 中声明电源/地平面），支持 4 层内电层铺铜、缝合过孔、严格 DRC 与截图导出。
 5. **出图即下单（嘉立创免费打板）**：`pcb_export_fab` 一键导出 Gerber / BOM / 贴片坐标（CPL）/ 分块交互式 iBOM；`pcb_order_jlc` 再调用 EasyEDA Pro 原生 `pcb_ManufactureData` 生成三条直通链接——**嘉立创 PCB 下单**（自动带上当前板的生产数据，可使用嘉立创每月免费打样券，以嘉立创活动规则为准）、**嘉立创 SMT 贴片**（BOM + 坐标导入）、**立创商城 BOM 配单**。传 `openPcbOrder: true` 时直接在编辑器里弹出原生下单页；提交订单与付款仍由用户本人在嘉立创页面确认。典型顺序：`pcb_flow_drc`（0 错误）→ `pcb_flow_save` → `pcb_export_fab` → `pcb_order_jlc`。
 
@@ -43,6 +43,10 @@
 - **Python `>= 3.10`**（仅用标准库运行 `pcb-flow` 布局/铺铜计算；运行 `inventory/sync_orders.py` 在线拉取订单时额外需要 `pip install requests`）
 - **自动布线引擎（内置，无需安装 Java）**：`pcb_flow_autoroute` / `pcb_flow_explore` / `pcb_flow_route_dsn` 默认使用 [Freerouting 2.6 原生 CLI](https://github.com/freerouting/freerouting)。首次使用时从官方 GitHub 发布页下载固定版本、校验 SHA256，装到 `%LOCALAPPDATA%\easyeda-mcp\routers\`（Linux/macOS：`~/.local/share/easyeda-mcp/routers/`），之后离线可用；也可以先调 `pcb_flow_router_setup` 预装和查看版本。支持 Windows x64、Linux x64/arm64、macOS arm64/x64。Freerouting 为 GPL-3.0，作为独立进程调用，不随本仓库分发。
   - 可选引擎 [fastroute](https://github.com/parisxmas/fastroute)（Rust 移植版，`engine: "fastroute"`，同样按需下载）。用自己的二进制：设置 `FREEROUTING_CLI` / `FASTROUTE`。旧的 Freerouting 2.1.0 jar 与 Java 运行器已移除，`FREEROUTING_JAR` / `FREEROUTING_JAVA` / `JAVA21_HOME` 不再生效（设置了会在结果的 `warnings` 里提示）。
+  - 重复布线：导入新结果前先删除铜层上的旧走线、圆弧和全部过孔（布线器拿到的 DSN 本来就不含旧走线，结果是完整布线），所以多次调用 `pcb_flow_autoroute` 是替换而不是叠加；`imported.cleared` 是删掉的数量，`keepExisting: true` 保留旧走线。铺铜、板框和丝印不动；用过 `pcb_flow_stitch` 的话布线后要重新打缝合过孔。
+  - `floorplan.json` 缺失时，`pcb_flow_place_optimize` / `pcb_flow_autoroute` / `pcb_flow_pours` / `pcb_flow_silk` / `pcb_flow_stitch` 按板框自动写一份默认配置（板尺寸、边距、退火参数、默认线宽 6 mil / 间距 9 mil），并在结果里以 `floorplanCreated` 返回，之后可按需改（固定连接器、加宽电源线、加铺铜）。板框中心须在原点（`pcb_setup_board` 的 `origin: "center"`）。
+  - `work/board.json` 保持最新：`pcb_flow_place_optimize` 先从编辑器重读（读不到时沿用旧文件并给出 `warning`），`pcb_flow_apply_placement` 应用布局后也会重读，所以新增或重新导入的器件不会漏掉，后续分析读到的也是新坐标。
+  - `pcb_flow_drc` 的示例消息带实测值：对象和网络、实际间距与要求值、位置（mil）、层和图元 ID，例如 `Track(+5V): e188 to Slot Region: e1e40 distance is 0.5mil, should be >= 11.8mil @ (-397.2, 51.4) mil`。
   - 选择引擎：`engine` 参数（`freerouting` | `fastroute`），或 `floorplan.json` 的 `"router"`，或环境变量 `PCB_FLOW_ROUTER`。`optimize: false` 只布线不优化（RC4 约 1 分钟，结果确定），适合快速试布和 `pcb_flow_explore` 排序；`timeoutSec` 是时间预算，到时布线器停下并写出当前最好结果。
   - 平面：`dsn_prep.py` 把 `floorplan.json` 的 `pours` 声明为 DSN 平面，默认 `"dsn_planes": "solid"`（只放铺铜的内层标为电源层，不走信号线），电源/地网络改为「短线 + 过孔进平面」。`"shared"` 只声明平面，`"off"` 恢复旧行为。
   - 差分对：`floorplan.json` 的 `"diff_pairs"` 条目带 `width_mil` 时，`dsn_prep.py` 把两条网络的线宽设成它；`net_rules` 里单独写了的网络以 `net_rules` 为准。带 `gap_mil` 且和普通间距不同时，加一条 `(class_class (classes P N) (rule (clearance gap (type wire_wire))))`，只管 P、N 两条走线之间的最小间距。Freerouting 2.6 读这条规则，但不会把差分对并排布线。这些字段可以用 free-router 的 `rules gen --apply` 生成。没有 `diff_pairs` 时，输出和以前完全一样。
@@ -82,11 +86,11 @@ npm install
 }
 ```
 
-> 若通过共享浏览器标签页接入（无需开启 Chrome 9222 调试端口），设置 `EASYEDA_CHROME_TABS_MCP`（以及可选的 `EASYEDA_PROFILE_ID`、`EASYEDA_SHARED_TAB_ID`）即可。未配置 `LCSC_INVENTORY` 时将自动回退加载仓库自带的脱敏样例 [`inventory/inventory.sample.json`](./inventory/inventory.sample.json)。
+> 若通过共享浏览器标签页接入（无需开启 Chrome 9222 调试端口），设置 `EASYEDA_CHROME_TABS_MCP`（以及可选的 `EASYEDA_PROFILE_ID`、`EASYEDA_SHARED_TAB_ID`）即可。标签页租约默认 600 s（`EASYEDA_ATTACH_TTL`，30–1800），每次调用续期；空闲接近到期时会自动换新租约，租约已失效（`idle_timeout` 等，命令未发出）时自动重新连接并重发一次；超时这类不确定命令是否已执行的错误则不重发。未配置 `LCSC_INVENTORY` 时将自动回退加载仓库自带的脱敏样例 [`inventory/inventory.sample.json`](./inventory/inventory.sample.json)。
 
 ---
 
-## 3. MCP 工具一览（51 Tools）
+## 3. MCP 工具一览（54 Tools）
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
@@ -108,7 +112,7 @@ npm run test:case1
 ```
 
 - **预期输出**：
-  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 51 个工具在线（含 `pcb_export_fab` / `pcb_order_jlc`）；
+  - `initialize` 返回 `easyeda-all-in-one-mcp v0.6.0`；`tools/list` 校验全部 54 个工具在线（含 `pcb_export_fab` / `pcb_order_jlc`）；
   - `inventory_search("0603 22R")` 命中 `C22356629`、`inventory_search("0402 4.7k")` 命中 `C25900`、`inventory_search("0603 0.1uF")` 命中 `C6119867`；
   - `inventory_check_bom` 正确标注 3 件拥有 / 1 件缺货，以 `CASE 1 ALL PASSED.`（exit `0`）退出。
 
