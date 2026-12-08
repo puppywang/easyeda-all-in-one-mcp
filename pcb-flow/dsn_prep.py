@@ -143,7 +143,7 @@ def declare_pairs(t, spec, class_names):
 
         (pair <name> (nets "P" "N") (gap <gap_mil>) (max_skew <max_skew_mm in mil>))
 
-    gap / max_skew only when the entry has gap_mil / max_skew_mm. Our Freerouting fork (branch free-router)
+    gap / max_skew only when the entry has gap_mil / max_skew_mm; max_skew not for "speed": "fs" / "slow" entries. Our Freerouting fork (branch free-router)
     registers the pair: a gap turns on pulling the legs together for that pair, a max skew turns on length
     matching to it. Upstream Freerouting skips the unknown (pair ...) scope (same SES as without it).
     """
@@ -160,7 +160,8 @@ def declare_pairs(t, spec, class_names):
         rule = f'    (pair {name} (nets "{p}" "{n}")'
         if dp.get("gap_mil") is not None:
             rule += f" (gap {float(dp['gap_mil']):g})"
-        if dp.get("max_skew_mm") is not None:
+        # length matching only for high-speed pairs: old floorplans may carry the 10 mm budget of fs / slow pairs
+        if dp.get("max_skew_mm") is not None and dp.get("speed", "hs") == "hs":
             rule += f" (max_skew {round(float(dp['max_skew_mm']) / MM_PER_MIL, 2):g})"
         lines.append(rule + ")\n")
         done.append(f"{p}/{n}")
