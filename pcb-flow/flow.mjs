@@ -141,6 +141,20 @@ export function makeFlow({ evalFn, cdpSend }) {
   }
   const sleep = (ms) => new Promise((z) => setTimeout(z, ms));
   const w = (dir, f) => { mkdirSync(join(dir, "work"), { recursive: true }); return join(dir, "work", f); };
+  // Fresh board.json + raw DSN export (+ best-effort schematic parts) for a headless routing job; refresh=false
+  // reuses work/board.json and work/optimize_raw.dsn (or route_raw.dsn).
+  const snapshotForRouting = async (dir, refresh) => {
+    const raw = w(dir, "optimize_raw.dsn");
+    if (refresh) {
+      await flow.readBoard(dir);
+      writeFileSync(raw, (await run("export_dsn.js")).text);
+      await flow.readSchematic(dir).catch(() => null);
+      return raw;
+    }
+    const found = [raw, w(dir, "route_raw.dsn")].find(existsSync);
+    if (!found || !existsSync(w(dir, "board.json"))) throw new Error("work/board.json or a raw DSN missing: run with refresh=true");
+    return found;
+  };
   const spec = (dir) => JSON.parse(readFileSync(join(dir, "floorplan.json"), "utf-8"));
   function py(dir, script, args, timeoutMs = 900000) {
     const p = spawnSync(PY, ["-I", join(FLOW_DIR, script), ...args], { cwd: dir, encoding: "utf-8", timeout: timeoutMs, maxBuffer: 64 << 20 });
@@ -497,6 +511,42 @@ export function makeFlow({ evalFn, cdpSend }) {
       return res;
     },
 
+    // Placement optimisation via free-router (roadmap step 2b): annealing on a fast routability proxy (with
+    // decap / crystal / protection / diff-pair guards, keys / LEDs / connectors locked), screening with the global
+    // router, then the best candidates and the base routed with Freerouting over several seeds. Nothing is written
+    // to the editor: the winning move list comes back for pcb_flow_apply_moves. Takes minutes, runs async.
+    async optimize(dir, { refresh = true, iters, chains, maxMoves, finalists, seeds, lock, moveUi, timeoutSec = 1800 } = {}) {
+      const raw = await snapshotForRouting(dir, refresh);
+      const outDir = join(w(dir, "optimize"), stampNow());
+      const args = ["optimize", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir];
+      const opt = { "--iters": iters, "--chains": chains, "--max-moves": maxMoves, "--finalists": finalists, "--seeds": seeds };
+      for (const [k, v] of Object.entries(opt)) if (v != null) args.push(k, String(v));
+      if (lock?.length) args.push("--lock", ...lock);
+      if (moveUi) args.push("--move-ui");
+      await freeRouterAsync(args, timeoutSec);
+      return optimizeResult(outDir);
+    },
+
+    // Route the current layout and each candidate move set with Freerouting (several seeds) and compare; a set
+    // wins only beyond the seed noise (tie margin). Use it before applying moves that were not verified this way.
+    async verifyMoves(dir, { candidates, refresh = true, seeds, timeoutSec = 1800 } = {}) {
+      const names = Object.keys(candidates || {});
+      if (!names.length) throw new Error("candidates: give at least one {name: [moves]}");
+      const raw = await snapshotForRouting(dir, refresh);
+      const outDir = join(w(dir, "optimize"), stampNow() + "-verify");
+      mkdirSync(outDir, { recursive: true });
+      const files = names.map((n) => {
+        const f = join(outDir, `${n.replace(/[^\w.-]+/g, "_")}.json`);
+        writeFileSync(f, JSON.stringify(candidates[n], null, 1));
+        return f;
+      });
+      const args = ["verify", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir,
+        "--moves", ...files];
+      if (seeds != null) args.push("--seeds", String(seeds));
+      await freeRouterAsync(args, timeoutSec);
+      return optimizeResult(outDir);
+    },
+
     // Move components by designator (x, y, rot as reported by pcb_flow_analyze suggestions). Like
     // applyPlacement this wipes tracks/vias/pours, because routing is invalid after a placement change.
     async applyMoves(dir, moves) {
@@ -513,6 +563,52 @@ export function makeFlow({ evalFn, cdpSend }) {
     },
   };
   return flow;
+}
+
+const stampNow = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+
+function optimizeResult(outDir) {
+  const doc = JSON.parse(readFileSync(join(outDir, "optimize.json"), "utf-8"));
+  const moves = (name) => (existsSync(join(outDir, name)) ? JSON.parse(readFileSync(join(outDir, name), "utf-8")) : null);
+  return { out: outDir, summary: readFileSync(join(outDir, "summary.md"), "utf-8"), winner: doc.decision?.winner ?? null,
+    winnerSmall: doc.decision?.winner_small ?? null, decision: doc.decision,
+    bestMoves: moves("best_moves.json"), bestMovesSmall: moves("best_moves_small.json") };
+}
+
+// Kill a process and its children (free-router spawns Freerouting); taskkill /T on Windows, the group elsewhere.
+function killTree(child) {
+  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+  else {
+    try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
+  }
+}
+
+// free-router runs that take minutes (optimize / verify): async, so the server stays responsive, and on timeout
+// the whole process tree is killed.
+function freeRouterAsync(args, timeoutSec) {
+  const home = process.env.FREE_ROUTER_HOME || "";
+  const boot = "import sys; h = sys.argv[1]; h and sys.path.insert(0, h); " +
+    "from free_router.cli import main; sys.exit(main(sys.argv[2:]))";
+  return new Promise((resolve, reject) => {
+    const child = spawn(PY, ["-I", "-c", boot, home, ...args], { env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
+    let out = "", err = "", killed = false;
+    const timer = setTimeout(() => { killed = true; killTree(child); }, timeoutSec * 1000);
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", (e) => { clearTimeout(timer); reject(new Error(`free-router failed to start: ${e.message}`)); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (killed) return reject(new Error(`free-router ${args[0]} killed after ${timeoutSec} s (process tree ended)`));
+      if (code !== 0) {
+        if (/No module named 'free_router'/.test(err)) {
+          return reject(new Error("free-router not found: `pip install -e <free-router checkout>` or set FREE_ROUTER_HOME to the checkout"));
+        }
+        return reject(new Error(`free-router ${args[0]} failed: ${(err || out).slice(-1500)}`));
+      }
+      resolve(out);
+    });
+  });
 }
 
 // Run the free-router CLI. Found via FREE_ROUTER_HOME (repo checkout) or an installed `free_router` package.

@@ -53,7 +53,7 @@
     - 在 free-router 评测集（RC4 / H723，4 层带平面）上，换了多种布线顺序都比 2.5 少 16–18% 信号过孔、线长短 3–5%。
     - 可用 `floorplan.json` 的 `"router_params"` 或调用参数 `routerParams` 覆盖或追加，例如 `{"autorouter.priority_net_classes": "USB_DP,USB_DM"}` 让关键网络先布、不被拆线（`dsn_prep.py` 给每个网络单独建了同名网络类）。
     - 可用的设置见 Freerouting 的 [settings.md](https://github.com/freerouting/freerouting/blob/v2.6.0/docs/settings.md)。
-- **可选（使用 `pcb_flow_analyze` 布局反馈，以及 `seeds` 多次试布打分时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
+- **可选（使用 `pcb_flow_analyze` 布局反馈、`pcb_flow_optimize` / `pcb_flow_verify_moves` 布局优化与验证，以及 `seeds` 多次试布打分时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
 
 ### 安装步骤
 
@@ -92,7 +92,7 @@ npm install
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_connect_pins`, `sch_draw_section`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参、分区框架绘制、共享母线与正交直连、全线段防碰撞批量连线、图元重构网表、结构化 DRC、无头转 PCB |
 | **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
-| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_apply_moves`, `pcb_export_fab`, `pcb_order_jlc` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL/iBOM 分块导出、**一键直通嘉立创打板/SMT/立创商城配单** |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_optimize`, `pcb_flow_verify_moves`, `pcb_flow_apply_moves`, `pcb_export_fab`, `pcb_order_jlc` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）与布局优化（搜索后用 Freerouting 多种子实测验证）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL/iBOM 分块导出、**一键直通嘉立创打板/SMT/立创商城配单** |
 
 ---
 

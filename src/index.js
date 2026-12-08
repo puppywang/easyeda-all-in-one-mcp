@@ -1759,6 +1759,57 @@ flowTool("pcb_flow_apply_moves", "Apply component moves in the editor",
   "(routing is invalid after a placement change) and refreshes work/board.json. Re-route afterwards.",
   { workDir, moves: z.array(flowMove) }, ({ workDir, moves }) => flow.applyMoves(workDir, moves));
 
+server.registerTool("pcb_flow_optimize", {
+  title: "Optimise placement for routing (free-router, verified with Freerouting)",
+  description: "Search better placements headless and verify them with the real router. Snapshots the live board (refresh=true), " +
+    "then free-router: (1) simulated annealing on a fast routability proxy (air-wire length + crossings), half the chains free, " +
+    "half limited to `maxMoves` moved parts; decaps / crystal / TVS-to-connector / inductor / diff-pair series parts may not get " +
+    "farther apart, fixed parts, connectors, keys, LEDs, holes and test points stay put (floorplan optimize.lock / optimize.free " +
+    "adjust that); (2) global-router screening; (3) the base and the best candidates (plus the pcb_flow_analyze bundle) routed with " +
+    "Freerouting over several seeds. A candidate wins only if its mean routed score beats the base by more than the seed noise " +
+    "(5 points) with the gate held. Nothing is written to the editor: apply `bestMoves` (best overall) or `bestMovesSmall` (best within maxMoves parts) " +
+    "with pcb_flow_apply_moves, then re-route. " +
+    "Takes minutes (about 4-6 on a 4-layer board with ~90 parts). Results in <workDir>/work/optimize/<run>/ (summary.md, optimize.json).",
+  inputSchema: {
+    workDir,
+    refresh: z.boolean().optional().describe("re-read board, raw DSN and schematic from the editor first (default true)"),
+    maxMoves: z.number().optional().describe("move limit of the limited chains (default 8; 0 = all chains unlimited)"),
+    iters: z.number().optional().describe("annealing steps per chain (default 4000)"),
+    chains: z.number().optional().describe("search chains (default 8)"),
+    finalists: z.number().optional().describe("candidates of each kind (free / limited) routed with Freerouting (default 2)"),
+    seeds: z.number().optional().describe("routing-order seeds per routed layout (default 4)"),
+    lock: z.array(z.string()).optional().describe("designators the search must not move"),
+    moveUi: z.boolean().optional().describe("allow moving keys, LEDs, holes, test points (default false)"),
+    timeoutSec: z.number().optional().describe("hard limit for the whole run (default 1800)"),
+  },
+}, async ({ workDir, ...o }) => {
+  try {
+    const r = await flow.optimize(workDir, o);
+    return text(r.summary + "\n\n```json\n" + JSON.stringify({ out: r.out, winner: r.winner, bestMoves: r.bestMoves, winnerSmall: r.winnerSmall,
+      bestMovesSmall: r.bestMovesSmall }, null, 1) + "\n```\n");
+  } catch (e) { return text({ error: e.message }); }
+});
+
+server.registerTool("pcb_flow_verify_moves", {
+  title: "Verify move sets with Freerouting (several seeds)",
+  description: "Route the current layout and each candidate move set headless with Freerouting over several routing-order seeds " +
+    "and compare mean routed scores (free-router bench metrics). A set counts as better only beyond the seed noise (5 points) " +
+    "and with the gate held. Use before applying moves that only the estimate has seen (e.g. the pcb_flow_analyze bundle: on " +
+    "the RC4 boards it routed worse). Nothing is written to the editor. Takes minutes.",
+  inputSchema: {
+    workDir,
+    candidates: z.record(z.array(flowMove)).describe("{name: [{ref, x, y, rot}]}: one or more move sets"),
+    refresh: z.boolean().optional().describe("re-read board, raw DSN and schematic from the editor first (default true)"),
+    seeds: z.number().optional().describe("routing-order seeds per layout (default 4)"),
+    timeoutSec: z.number().optional().describe("hard limit for the whole run (default 1800)"),
+  },
+}, async ({ workDir, ...o }) => {
+  try {
+    const r = await flow.verifyMoves(workDir, o);
+    return text(r.summary + "\n\n```json\n" + JSON.stringify({ out: r.out, winner: r.winner, decision: r.decision }, null, 1) + "\n```\n");
+  } catch (e) { return text({ error: e.message }); }
+});
+
 flowTool("pcb_flow_native_autoroute", "Autoroute using the EasyEDA Pro built-in engine",
   "Run EasyEDA Pro V4.1+ pcb_Document.startAutoRouting (ultraFast in-browser or balanced/quality server job) and poll until done.",
   {
