@@ -458,6 +458,61 @@ export function makeFlow({ evalFn, cdpSend }) {
       return v.result;
     },
 
+    // The editor DRC as a pass / fail gate. Rebuilds the pours first (stale fills give pour-to-via errors), runs the
+    // DRC and compares its categories with a baseline: errors that were there before routing (e.g. the netlist
+    // mismatch of a copied project) do not fail the gate, anything new or more of the same does.
+    //   baseline "save": store the current categories as <workDir>/work/drc_baseline.json (run once on the board
+    //     as it was before routing); "compare" (default): gate against that file, or against zero errors when it
+    //     is missing; "none": gate against zero errors.
+    // rules: also save the editor's DRC rule configuration to work/drc_rules.json and check it against the fab
+    // parameters with `free-router fab check` (rules gen --work then follows the stricter of the two).
+    async drcGate(dir, { baseline = "compare", rebuild = true, rules = true } = {}) {
+      const out = { mode: baseline };
+      if (rebuild) out.rebuild = await flow.rebuildPours();
+      const cats = await flow.drc();
+      const count = Object.fromEntries(cats.map((c) => [c.category, c.count]));
+      out.total = cats.reduce((a, c) => a + (c.count || 0), 0);
+      const bfile = w(dir, "drc_baseline.json");
+      if (baseline === "save") {
+        writeFileSync(bfile, JSON.stringify({ saved: new Date().toISOString(), categories: count, examples: cats }, null, 1));
+        Object.assign(out, { pass: true, baselineFile: bfile, categories: cats });
+      } else {
+        let base = {}, from = "zero errors";
+        if (baseline !== "none" && existsSync(bfile)) {
+          const b = JSON.parse(readFileSync(bfile, "utf-8"));
+          base = b.categories || {};
+          from = `${bfile} (${b.saved})`;
+        }
+        out.against = from;
+        out.new = cats.filter((c) => c.count > (base[c.category] || 0))
+          .map((c) => ({ category: c.category, count: c.count, baseline: base[c.category] || 0, examples: c.examples }));
+        out.known = cats.filter((c) => c.count <= (base[c.category] || 0)).map((c) => ({ category: c.category, count: c.count }));
+        out.fixed = Object.keys(base).filter((k) => !(k in count)).map((k) => ({ category: k, baseline: base[k] }));
+        out.pass = out.new.length === 0;
+      }
+      if (rules) {
+        try {
+          const v = await evalFn(`async () => { const r = window._EXTAPI_ROOT_;
+            return { __ok: true, result: { name: await r.pcb_Drc.getCurrentRuleConfigurationName().catch(() => null),
+              layers: await r.pcb_Layer.getTheNumberOfCopperLayers().catch(() => null),
+              config: await r.pcb_Drc.getCurrentRuleConfiguration() } }; }`);
+          if (v && v.__error) throw new Error(v.__error);
+          const rfile = w(dir, "drc_rules.json");
+          writeFileSync(rfile, JSON.stringify({ name: v.result.name, ...(v.result.config || {}) }, null, 1));
+          const layers = v.result.layers || 4;
+          const chk = JSON.parse(freeRouter(["fab", "check", "--editor-rules", rfile, "--layers", String(layers), "--json"], 60));
+          out.rules = { file: rfile, ruleSet: v.result.name || "(current)", layers, limits: chk.effective,
+            looser: chk.check.filter((r) => r.verdict === "looser"),
+            stricter: chk.check.filter((r) => r.verdict === "stricter").map((r) => `${r.label} ${r.editor} ${r.unit} (fab ${r.fab})`) };
+          if (out.rules.looser.length) out.warning = "the editor DRC is looser than the fab on: " +
+            out.rules.looser.map((r) => `${r.label} ${r.editor} < ${r.fab} ${r.unit}`).join(", ");
+        } catch (e) {
+          out.rules = { error: e.message };
+        }
+      }
+      return out;
+    },
+
     // Render the current editor view to <workDir>/img/<name>.png; hideLayers e.g. [1,3,5,7,9] = bottom view.
     async snapshot(dir, { name = "board", hideLayers = [] } = {}) {
       const { b64 } = await run("snap.js", { hide: hideLayers });

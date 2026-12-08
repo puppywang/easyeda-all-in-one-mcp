@@ -1762,6 +1762,20 @@ flowTool("pcb_flow_drc", "DRC summary", "Run pcb_Drc.check and return error cate
   "e.g. 'Track(+5V): e188 to Slot Region: e1e40 distance is 0.5mil, should be >= 11.8mil @ (-397.2, 51.4) mil, Top Layer [ids …]'.",
   {}, () => flow.drc());
 
+flowTool("pcb_flow_drc_gate", "DRC gate (pass / fail)",
+  "Rebuild the pours, run the editor DRC and gate on it. baseline 'save' stores the current error categories as " +
+  "<workDir>/work/drc_baseline.json (run it once on the board before routing, so errors that were already there, " +
+  "such as a copied project's netlist mismatch, do not fail the gate); 'compare' (default) passes when no category " +
+  "has more errors than the baseline (no baseline file = zero errors allowed); 'none' allows zero errors. " +
+  "Returns pass, new [{category, count, baseline, examples}], known, fixed. rules (default true): saves the editor's " +
+  "DRC rule configuration to work/drc_rules.json and checks it against the fab parameters (free-router fab check): " +
+  "rules.limits are the widths / gaps routing must keep (the stricter of fab and editor), rules.looser / warning list " +
+  "editor rules looser than what the fab can make. free-router rules gen --work picks up drc_rules.json.",
+  { workDir, baseline: z.enum(["compare", "save", "none"]).optional(),
+    rebuild: z.boolean().optional().describe("rebuild all pours first (default true)"),
+    rules: z.boolean().optional().describe("save and check the editor's DRC rules (default true)") },
+  ({ workDir, baseline, rebuild, rules }) => flow.drcGate(workDir, { baseline, rebuild, rules }));
+
 flowTool("pcb_flow_metrics", "Routing metrics", "Track segments, length per layer (mm), width histogram, vias per net.",
   {}, () => flow.metrics());
 
