@@ -1,9 +1,15 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
+// Errors chrome-tab-mcp raises before a command reaches the page: the session's lease lapsed (idle_timeout), it was
+// detached, or the bridge restarted and no longer knows it. The command did not run, so it is safe to attach again
+// and send it once more. "Debugger detached while command was running" and timeouts are ambiguous: never replayed.
+export const NOT_SENT = /Debugger session (detached: |is detached|expired)|Unknown session or session belongs/;
+const RENEW_MARGIN_MS = 15000;
+
 // Reuse a user-shared EDA tab without enabling a Chrome debugging port.
-export function sharedEditor(entry) {
-  let client, session, connecting;
+export function sharedEditor(entry, { now = Date.now } = {}) {
+  let client, session, connecting, ttlMs = 0, lastUse = 0;
 
   async function call(name, args) {
     const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 65000 });
@@ -45,23 +51,36 @@ export function sharedEditor(entry) {
     const rawTtl = Number(process.env.EASYEDA_ATTACH_TTL || 600);
     const ttl_seconds = Math.min(1800, Math.max(30, Number.isFinite(rawTtl) ? Math.round(rawTtl) : 600));
     session = (await call("attach_tab", { ...matches[0], ttl_seconds })).session_id;
+    ttlMs = ttl_seconds * 1000;
+    lastUse = now();
+  }
+
+  async function ensureSession() {
+    // the lease lapses after ttl without a command: start a fresh one instead of failing the first call after a pause
+    if (session && now() - lastUse > ttlMs - RENEW_MARGIN_MS) await close();
+    if (session) return;
+    connecting ??= connect().catch(async (error) => {
+      await close();
+      throw error;
+    }).finally(() => { connecting = undefined; });
+    await connecting;
   }
 
   return {
     async send(method, params) {
-      if (!session) {
-        connecting ??= connect().catch(async error => {
-          await close();
+      for (let attempt = 0; ; attempt++) {
+        await ensureSession();
+        const id = session;
+        lastUse = now(); // chrome-tab-mcp renews the lease when the command starts
+        try {
+          return await call("send_cdp", { session_id: id, method, params, timeout_ms: 55000 });
+        } catch (error) {
+          const message = String(error?.message || error);
+          // drop the session only if no concurrent call has replaced it already
+          if (/detach|disconnect|unknown session|expired|timed out|timeout/i.test(message) && session === id) await close();
+          if (attempt === 0 && NOT_SENT.test(message)) continue; // never ran: attach again and send it once more
           throw error;
-        }).finally(() => { connecting = undefined; });
-        await connecting;
-      }
-      // Never replay an ambiguous edit after a timeout or detachment.
-      try {
-        return await call("send_cdp", { session_id: session, method, params, timeout_ms: 55000 });
-      } catch (error) {
-        if (/detach|disconnect|unknown session|expired|timed out|timeout/i.test(String(error))) await close();
-        throw error;
+        }
       }
     },
     close

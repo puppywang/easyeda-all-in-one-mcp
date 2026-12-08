@@ -1,6 +1,8 @@
 // pcb-flow: coarse-grained PCB layout/routing steps for EasyEDA Pro, driven over CDP.
 // Geometry is solved by engines (SA placer, Freerouting 2.6 / fastroute), the editor only receives finished results.
 // Every step reads/writes files under a per-board `workDir` holding `floorplan.json` (the board spec).
+// When floorplan.json is missing, place_optimize / autoroute / pours / silk / stitch write a default one from the
+// board outline (see ensureFloorplan) and report it as `floorplanCreated`.
 //
 // floorplan.json keys: board_half, edge_margin, clearance, barrier[x0,x1] (optional isolation strip),
 //   bus_nets (nets of the left domain), fixed {des:{x,y,rot}}, weights, t_start, t_end,
@@ -14,6 +16,7 @@ import { cpus } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureRouter, routerName, routerStatus, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
+import { runPython } from "./run-python.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -160,10 +163,50 @@ export function makeFlow({ evalFn, cdpSend }) {
     return found;
   };
   const spec = (dir) => JSON.parse(readFileSync(join(dir, "floorplan.json"), "utf-8"));
+
+  // floorplan.json missing -> write a minimal default derived from the board outline (layer 11), so a fresh
+  // board can be placed and routed without hand-writing one first. Returns null when the file already exists,
+  // else { file, floorplan, note } for the caller to report. Units are mil, like every pcb_* coordinate.
+  async function ensureFloorplan(dir) {
+    const file = join(dir, "floorplan.json");
+    if (existsSync(file)) return null;
+    // the bbox includes the outline's stroke: shrink it by half the line width on each side to get the edge centre line
+    const raw = await evalFn(`async () => { const r = window._EXTAPI_ROOT_; const ids = []; let lw = 0;
+      for (const ns of ['pcb_PrimitiveLine', 'pcb_PrimitivePolyline', 'pcb_PrimitiveArc']) {
+        const all = (await r[ns]?.getAll?.().catch(() => [])) || [];
+        for (const p of all) if ((p.getState_Layer?.() ?? p.layerId ?? p.layer) === 11) {
+          ids.push(p.getState_PrimitiveId?.() ?? p.primitiveId); lw = Math.max(lw, Number(p.getState_LineWidth?.() ?? p.lineWidth) || 0); }
+      }
+      return ids.length ? { bb: await r.pcb_Primitive.getPrimitivesBBox(ids.filter(Boolean)), lw } : null; }`);
+    const half = raw ? raw.lw / 2 : 0;
+    const bb = raw && raw.bb && { minX: raw.bb.minX + half, maxX: raw.bb.maxX - half, minY: raw.bb.minY + half, maxY: raw.bb.maxY - half };
+    if (!bb || !(bb.maxX > bb.minX) || !(bb.maxY > bb.minY)) {
+      throw new Error(`${file} is missing and the PCB has no board outline to derive one from: ` +
+        "run pcb_setup_board (origin 'center') first, or write floorplan.json yourself");
+    }
+    const r1 = (v) => Math.round(v * 100) / 100;
+    const fp = {
+      board_half_x: r1((bb.maxX - bb.minX) / 2), board_half_y: r1((bb.maxY - bb.minY) / 2),
+      edge_margin: 40, clearance: 20, fixed: {},
+      weights: { hpwl: 1, cross: 120, overlap: 30, viol: 200 }, t_start: 3000, t_end: 2,
+      net_rules: { default: { width: 6, clearance: 9 } },
+    };
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, JSON.stringify(fp, null, 2));
+    const cx = (bb.minX + bb.maxX) / 2, cy = (bb.minY + bb.maxY) / 2;
+    const note = "default floorplan.json written from the board outline. Edit it to pin connectors (fixed: {J1: {x, y, rot}}), " +
+      "widen power nets (net_rules: {\"+5V\": {width, clearance}}) or add pours, then re-run." +
+      (Math.abs(cx) > 1 || Math.abs(cy) > 1
+        ? ` WARNING: the outline is centred at (${r1(cx)}, ${r1(cy)}) mil, but the placer assumes the board centre is the origin: ` +
+          "recreate the outline with pcb_setup_board origin 'center'."
+        : "");
+    return { file, floorplan: fp, note };
+  }
+  // Every helper only computes files under work/ and runs before the step touches the editor: a failure leaves the
+  // board as it was, so the message can say that calling again is safe.
   function py(dir, script, args, timeoutMs = 900000) {
-    const p = spawnSync(PY, ["-I", join(FLOW_DIR, script), ...args], { cwd: dir, encoding: "utf-8", timeout: timeoutMs, maxBuffer: 64 << 20 });
-    if (p.status !== 0) throw new Error(`${script} failed: ${(p.stderr || p.error?.message || "").slice(-1500)}`);
-    return p.stdout;
+    return runPython(PY, join(FLOW_DIR, script), args, { cwd: dir, timeoutMs, name: script,
+      after: "Nothing was changed in the editor; calling the tool again is safe." });
   }
 
   // Score routed sessions with free-router (same metrics and weights as `free-router bench`). Needs a fresh
@@ -195,30 +238,44 @@ export function makeFlow({ evalFn, cdpSend }) {
     },
 
     async placeOptimize(dir, { seeds = 8, iters = 30000, top = 4 } = {}) {
-      if (!existsSync(w(dir, "board.json"))) await flow.readBoard(dir);
-      const log = py(dir, "placer.py", ["--board", w(dir, "board.json"), "--spec", join(dir, "floorplan.json"),
+      const created = await ensureFloorplan(dir);
+      // placer.py takes the parts, their ids, footprints and pad nets from board.json: read it fresh, or parts added or
+      // re-imported since the last snapshot would be missing / carry stale ids that apply_placement cannot find
+      let boardWarning;
+      try {
+        await flow.readBoard(dir);
+      } catch (e) {
+        if (!existsSync(w(dir, "board.json"))) throw e;
+        boardWarning = `work/board.json could not be refreshed (${String(e.message).split("\n")[0]}); the existing snapshot was placed`;
+      }
+      const log = await py(dir, "placer.py", ["--board", w(dir, "board.json"), "--spec", join(dir, "floorplan.json"),
         "--seeds", String(seeds), "--iters", String(iters), "--top", String(top), "--out", w(dir, "candidates.json")]);
       writeFileSync(w(dir, "placer.log"), log);
-      return JSON.parse(readFileSync(w(dir, "candidates.json"), "utf-8")).map((c) => ({ seed: c.seed, cost: c.cost }));
+      const candidates = JSON.parse(readFileSync(w(dir, "candidates.json"), "utf-8")).map((c) => ({ seed: c.seed, cost: c.cost }));
+      const extra = { ...(created ? { floorplanCreated: created } : {}), ...(boardWarning ? { warning: boardWarning } : {}) };
+      return Object.keys(extra).length ? { ...extra, candidates } : candidates;
     },
 
     async applyPlacement(dir, seed) {
       const c = JSON.parse(readFileSync(w(dir, "candidates.json"), "utf-8")).find((x) => x.seed === seed);
       if (!c) throw new Error(`seed ${seed} not in candidates.json`);
-      return await run("apply_place.js", { place: c.place }); // also wipes tracks/vias/pours
+      const res = await run("apply_place.js", { place: c.place }); // also wipes tracks/vias/pours
+      // like applyMoves: work/board.json must describe the placement now in the editor, not the one before it
+      return { ...res, board: await flow.readBoard(dir) };
     },
 
     // seeds > 1: route that many times in parallel (different routing orders) and import the best; runs are
     // compared with the free-router score when free-router is installed (score=true also scores a single run).
     async autoroute(dir, { tag = "route", passes = 30, timeoutSec = 150, doImport = true, engine, optimize = true, seeds = 1,
-      routerParams, score } = {}) {
+      routerParams, score, keepExisting = false } = {}) {
+      const created = await ensureFloorplan(dir);
       const s = spec(dir);
       const name = pickEngine(engine, s);
       const router = await ensureRouter(name); // downloads the pinned release on first use
       const params = { ...(s.router_params || {}), ...(routerParams || {}) };
       const { text } = await run("export_dsn.js");
       writeFileSync(w(dir, `${tag}_raw.dsn`), text);
-      py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
+      await py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
       const sesPath = w(dir, `${tag}.ses`);
       rmSync(sesPath, { force: true });
       const warn = legacyWarnings();
@@ -243,8 +300,10 @@ export function makeFlow({ evalFn, cdpSend }) {
         ...(runs.length > 1 ? { bestSeed: best.seed, runs: runs.map(runSummary) } : {}),
         ...(router.downloaded ? { installed: router.path } : {}) };
       if (warn.length) res.warnings = warn;
+      if (created) res.floorplanCreated = created;
       if (res.routed && doImport) {
-        res.imported = await run("import_ses.js", { ses: best.sesTxt });
+        // the router saw no existing wiring (dsn_prep strips it), so its SES is the full routing: replace, don't stack
+        res.imported = await run("import_ses.js", { ses: best.sesTxt, clear: !keepExisting });
         res.widths = await run("set_widths.js", { rules: s.net_rules }); // SES import resets widths to default
       }
       return res;
@@ -326,6 +385,7 @@ export function makeFlow({ evalFn, cdpSend }) {
     },
 
     async pours(dir) {
+      await ensureFloorplan(dir);
       const s = spec(dir);
       const made = await run("pours.js", { half_x: s.board_half_x ?? s.board_half, half_y: s.board_half_y ?? s.board_half, pours: s.pours || [] });
       return { made, rebuild: await flow.rebuildPours() };
@@ -348,23 +408,25 @@ export function makeFlow({ evalFn, cdpSend }) {
     },
 
     async silk(dir) {
+      await ensureFloorplan(dir);
       const labels = await run("silk_measure.js");
       writeFileSync(w(dir, "labels.json"), JSON.stringify(labels, null, 1));
       await flow.readBoard(dir);
       const { text } = await run("export_dsn.js");
       writeFileSync(w(dir, "silk_raw.dsn"), text);
-      py(dir, "silk_placer.py", [w(dir, "labels.json"), w(dir, "board.json"), w(dir, "silk_raw.dsn"), w(dir, "silk_plan.json"), join(dir, "floorplan.json")]);
+      await py(dir, "silk_placer.py", [w(dir, "labels.json"), w(dir, "board.json"), w(dir, "silk_raw.dsn"), w(dir, "silk_plan.json"), join(dir, "floorplan.json")]);
       const plan = JSON.parse(readFileSync(w(dir, "silk_plan.json"), "utf-8"));
       const applied = await run("silk_apply.js", { plan });
       return { placed: plan.filter((p) => !p.failed).length, failed: plan.filter((p) => p.failed).map((p) => p.text), applied };
     },
 
     async stitch(dir) {
+      await ensureFloorplan(dir);
       writeFileSync(w(dir, "tracks.json"), JSON.stringify(await run("read_tracks.js")));
       await flow.readBoard(dir);
       const { text } = await run("export_dsn.js");
       writeFileSync(w(dir, "stitch_raw.dsn"), text);
-      const log = py(dir, "stitch.py", [w(dir, "tracks.json"), w(dir, "board.json"), w(dir, "stitch_raw.dsn"), join(dir, "floorplan.json"), w(dir, "stitch_plan.json")]);
+      const log = await py(dir, "stitch.py", [w(dir, "tracks.json"), w(dir, "board.json"), w(dir, "stitch_raw.dsn"), join(dir, "floorplan.json"), w(dir, "stitch_plan.json")]);
       const vias = JSON.parse(readFileSync(w(dir, "stitch_plan.json"), "utf-8"));
       const created = await run("add_vias.js", { vias });
       // pours were filled before these vias existed: refill, or DRC reports pour-to-via clearance errors
@@ -373,9 +435,21 @@ export function makeFlow({ evalFn, cdpSend }) {
     },
 
     async drc() {
+      // explanation.str is a template ("{obj1} to {obj2} distance is {minDistance}, should be {shouldBe}") filled from
+      // explanation.param; obj1/obj2 there are generic ("Object 1"), the real names are e.obj1/e.obj2 (type + net + id).
+      // pos is in 10 mil units (pcb_* coordinates are mil); objs are the primitive ids, usable with pcb_PrimitiveLine.get etc.
       const src = `async () => { const r = window._EXTAPI_ROOT_; const res = await r.pcb_Drc.check(true, false, true);
+        const nm = (o) => o ? ((o.typeName || '') + (o.suffix || '')) : '';
+        const fmt = (e) => { const ex = e.explanation || {}; const vals = Object.assign({}, ex.param || {});
+          if (nm(e.obj1)) vals.obj1 = nm(e.obj1); if (nm(e.obj2)) vals.obj2 = nm(e.obj2);
+          let s = ex.str ? ex.str.replace(/\\{(\\w+)\\}/g, (m, k) => vals[k] != null ? String(vals[k]) : m) : (e.ruleName || e.errorObjType || '');
+          const pos = e.pos || (ex.errData && ex.errData.position);
+          if (pos && isFinite(pos.x)) s += ' @ (' + (pos.x * 10).toFixed(1) + ', ' + (pos.y * 10).toFixed(1) + ') mil';
+          if (e.layer) s += ', ' + e.layer;
+          if (e.objs && e.objs.length) s += ' [ids ' + e.objs.join(', ') + ']';
+          return s; };
         const walk = (g, path, out) => { for (const x of g || []) { if (x.list && x.list.length && x.list[0].list) walk(x.list, path.concat(x.name), out);
-          else out.push({ category: path.concat(x.name).join(' / '), count: x.count, examples: (x.list || []).slice(0, 3).map(e => (e.explanation && e.explanation.str) || e.ruleName) }); } return out; };
+          else out.push({ category: path.concat(x.name).join(' / '), count: x.count, examples: (x.list || []).slice(0, 3).map(fmt) }); } return out; };
         return { __ok: true, result: walk(res, [], []) }; }`;
       const v = await evalFn(src);
       if (v && v.__error) throw new Error(v.__error);

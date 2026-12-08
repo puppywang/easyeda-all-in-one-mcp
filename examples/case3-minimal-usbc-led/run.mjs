@@ -56,7 +56,9 @@ const rpc = (method, params = {}, timeoutMs = 90000) =>
 const callTool = async (name, args = {}) => {
   const r = await rpc("tools/call", { name, arguments: args });
   assert.equal(r.isError, undefined, `Tool ${name} error: ${r?.content?.[0]?.text}`);
-  return JSON.parse(r.content[0].text);
+  const t = r.content[0].text;
+  // some tools pass a plain string through, e.g. open_document returns "<doc>@<project>" on EasyEDA Pro 4.1.126
+  try { return JSON.parse(t); } catch { return t; }
 };
 
 const dirVec = (rot) => ({ 0: [1, 0], 90: [0, 1], 180: [-1, 0], 270: [0, -1] }[Number(rot)] || [1, 0]);
@@ -81,14 +83,18 @@ try {
 
   // Inspect LED polarity automatically via lib_inspect_pinout
   const ledInfo = await callTool("lib_inspect_pinout", { lcsc: "C52676007" });
-  console.log("[PASS] lib_inspect_pinout(C52676007):", ledInfo.name, "diodeHint=", ledInfo.diodeHint);
+  // C52676007's symbol has pins named "+" (2) and "-" (1): the hint must come back, not be papered over with defaults
+  assert.ok(ledInfo.diodeHint, "lib_inspect_pinout(C52676007) returned no diodeHint");
+  assert.equal(ledInfo.diodeHint.anodePin, "2", `anodePin: expected "2", got ${ledInfo.diodeHint.anodePin}`);
+  assert.equal(ledInfo.diodeHint.cathodePin, "1", `cathodePin: expected "1", got ${ledInfo.diodeHint.cathodePin}`);
+  console.log("[PASS] lib_inspect_pinout(C52676007):", ledInfo.name, "diodeHint=", JSON.stringify(ledInfo.diodeHint));
 
   const specs = [
     { ref: "J1", lcsc: "C2765186", x: 0, y: 0, pins: { A1B12: "GND", B1A12: "GND", 13: "GND", 14: "GND", A4B9: "+5V", B4A9: "+5V", A5: "CC1", B5: "CC2" } },
     { ref: "R1", lcsc: "C25900", x: 400, y: 120, pins: { 1: "CC1", 2: "GND" } },
     { ref: "R2", lcsc: "C25900", x: 400, y: 0, pins: { 1: "CC2", 2: "GND" } },
     { ref: "R3", lcsc: "C22104", x: 400, y: -120, pins: { 1: "+5V", 2: "LED_A" } },
-    { ref: "D1", lcsc: "C52676007", x: 650, y: -120, pins: { [ledInfo.diodeHint?.anodePin || "2"]: "LED_A", [ledInfo.diodeHint?.cathodePin || "1"]: "GND" } },
+    { ref: "D1", lcsc: "C52676007", x: 650, y: -120, pins: { [ledInfo.diodeHint.anodePin]: "LED_A", [ledInfo.diodeHint.cathodePin]: "GND" } },
   ];
 
   for (const s of specs) {
@@ -139,6 +145,11 @@ try {
   console.log(`[PASS] pcb_setup_board: 30x20mm 2-layer saved=${setup.saved}`);
   console.log("CASE 3 ALL PASSED.");
 } finally {
+  // Close stdin and let the server exit on its own: it detaches the shared EasyEDA tab on stdin end. Killing it
+  // straight away (TerminateProcess on Windows) skips that, and the tab stays locked for EASYEDA_ATTACH_TTL (600 s).
+  const exited = new Promise((resolve) => child.once("exit", resolve));
   try { child.stdin.end(); } catch {}
-  child.kill();
+  const t = setTimeout(() => child.kill(), 5000);
+  await exited;
+  clearTimeout(t);
 }
