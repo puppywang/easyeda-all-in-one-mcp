@@ -156,13 +156,15 @@ async function install(name) {
   }
 }
 
-/** Version a Freerouting CLI build reports on start ("Freerouting CLI v2.6.0-fr.1"), or null. Bounded to 60 s. */
+/** Version a Freerouting CLI build reports on start, or null. Bounded to 60 s. The free-router fork keeps the
+ *  release version (another version would make it re-save the shared freerouting.json and drop its router
+ *  settings) and adds a marker: "Freerouting CLI v2.6.0 (build-date: ...) free-router fork fr.1" -> "2.6.0-fr.1". */
 export function probeVersion(exe) {
   const p = spawnSync(exe, ["--help", "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true"],
     { encoding: "utf-8", timeout: 60 * 1000, killSignal: "SIGKILL", windowsHide: true,
       env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true" } });
-  const m = ((p.stdout || "") + (p.stderr || "")).match(/Freerouting CLI v(\S+)/);
-  return m ? m[1] : null;
+  const m = ((p.stdout || "") + (p.stderr || "")).match(/Freerouting CLI v(\S+)[^\r\n]*?(?:free-router fork (\S+))?\s*$/m);
+  return m ? (m[2] ? `${m[1]}-${m[2]}` : m[1]) : null;
 }
 
 /** Install a local build of a router (copied, with version and SHA256 in local.json); it then replaces the release. */
