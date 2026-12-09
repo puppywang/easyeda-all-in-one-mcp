@@ -20,6 +20,7 @@ import { runPython } from "./run-python.mjs";
 import { routingBudget, localJarRuntime, mapRoutingJobs, canImportRoute } from "./router-runtime.mjs";
 import { dsnTranslationFromOutline, isNonCentred, requireDsnTranslation } from "./board-coordinates.mjs";
 import { importRoutedSession } from "./import-routing.mjs";
+import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRELUDE } from "./source-fingerprint.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -143,7 +144,9 @@ const runSummary = (r) => ({ seed: r.seed, routed: r.ok, incomplete: r.incomplet
 // cdpSend(method, params) sends a raw CDP command (used for the Shift+B pour rebuild hotkey).
 export function makeFlow({ evalFn, cdpSend }) {
   async function run(name, args = {}) {
+    const prelude = ["snapshot_document.js", "import_ses.js"].includes(name) ? SOURCE_FINGERPRINT_PRELUDE : "";
     const src = `async () => { const r = window._EXTAPI_ROOT_; if (!r) return { __error: "no _EXTAPI_ROOT_" };
+      ${prelude}
       const __fn = (${snippet(name)});
       try { return { __ok: true, result: await __fn(${JSON.stringify(args)}) }; }
       catch (e) { return { __error: (e && e.message) || String(e) }; } }`;
@@ -178,15 +181,20 @@ export function makeFlow({ evalFn, cdpSend }) {
     const current = await run("snapshot_document.js", { withSource, expected });
     if (!withSource) return current;
     const sha256 = createHash("sha256").update(current.source, "utf8").digest("hex");
-    if (sha256 !== current.sha256) throw new Error("PCB snapshot hash mismatch; refusing to modify the editor.");
+    if (sha256 !== current.sha256 || sha256 !== current.rawSha256) throw new Error("PCB snapshot raw hash mismatch; refusing to modify the editor.");
+    const fingerprint = { strategy: SOURCE_FINGERPRINT_STRATEGY,
+      sha256: createHash("sha256").update(normalizePcbSource(current.source, current.identity.documentUuid), "utf8").digest("hex") };
+    if (current.fingerprint?.strategy !== fingerprint.strategy || current.fingerprint?.sha256 !== fingerprint.sha256) {
+      throw new Error("PCB snapshot design fingerprint mismatch; refusing to modify the editor.");
+    }
     const folder = join(dir, "work", "backups", `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`);
     mkdirSync(folder, { recursive: true });
     const file = join(folder, `${String(label).replace(/[^A-Za-z0-9_.-]/g, "_")}.pcb-source.txt`);
     writeFileSync(file, current.source, "utf8");
-    const backup = { file, sha256, bytes: Buffer.byteLength(current.source, "utf8"),
+    const backup = { file, sha256, rawSha256: sha256, fingerprint, bytes: Buffer.byteLength(current.source, "utf8"),
       identity: current.identity, saved: new Date().toISOString() };
     writeFileSync(join(folder, "manifest.json"), JSON.stringify(backup, null, 2));
-    return { identity: current.identity, sha256, backup, folder };
+    return { identity: current.identity, sha256, rawSha256: sha256, fingerprint, backup, folder };
   }
 
 
@@ -342,7 +350,7 @@ export function makeFlow({ evalFn, cdpSend }) {
         // Validate project, active PCB and its full content again in the same page call that removes copper.
         try {
           res.imported = await importRoutedSession(run, { ses: best.sesTxt, clear: !keepExisting,
-            expected: { ...before.identity, sha256: before.sha256 } });
+            expected: { ...before.identity, fingerprint: before.fingerprint } });
         } catch (e) {
           throw new Error(`${e.message} PCB source backup: ${before.backup.file}; routed SES: ${sesPath}. Do not replay until the editor state is reconciled.`);
         }
@@ -382,7 +390,7 @@ export function makeFlow({ evalFn, cdpSend }) {
       // Import the exact winning SES, with the same identity/content protection as autoroute.
       const final = { ...best, backup: before.backup,
         imported: await importRoutedSession(run, { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8"),
-          expected: { ...before.identity, sha256: before.sha256 } }) };
+          expected: { ...before.identity, fingerprint: before.fingerprint } }) };
       writeFileSync(w(dir, "explore.json"), JSON.stringify({ rows, best: best.seed, final }, null, 1));
       return { ranking: rows.map(({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score }) => ({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score })), best: best.seed, final };
     },

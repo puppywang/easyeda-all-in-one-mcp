@@ -8,13 +8,18 @@ import { File } from "node:buffer";
 import { makeFlow, routeRuns } from "../pcb-flow/flow.mjs";
 import { routingBudget, localJarRuntime, canImportRoute } from "../pcb-flow/router-runtime.mjs";
 import { importRoutedSession } from "../pcb-flow/import-routing.mjs";
+import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRELUDE } from "../pcb-flow/source-fingerprint.mjs";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
 const snippet = name => readFileSync(new URL("../pcb-flow/js/" + name, import.meta.url), "utf8");
 const identity = { projectUuid: "project-a", documentUuid: "pcb-2" };
 const doc = { documentType: 3, parentProjectUuid: identity.projectUuid, uuid: identity.documentUuid };
 const ses = '(session "test" (routes (network_out)))';
-const source = 'PCB source with the original copper';
+const source = '{"type":"DOCHEAD"}||{"docType":"PCB","client":"export-a","uuid":"pcb-2","updateTime":1,"version":"1","futureFlag":1}|\n' +
+  '{"type":"LINE","id":"track"}||{"x1":10,"y1":20,"x2":30,"y2":20}|\n' +
+  '{"type":"COMPONENT","id":"u1"}||{"x":100,"y":200,"rotation":90}|\n';
+const fingerprint = text => ({ strategy: SOURCE_FINGERPRINT_STRATEGY,
+  sha256: hash(normalizePcbSource(text, identity.documentUuid)) });
 function importFixture({ current = doc, currentSource = source, switchAfterRead = false, importedLines } = {}) {
   const calls = [];
   let identities = 0;
@@ -32,8 +37,8 @@ function importFixture({ current = doc, currentSource = source, switchAfterRead 
       return true;
     } },
   };
-  const fn = new Function("r", "File", "crypto", "TextEncoder", "return (" + snippet("import_ses.js") + ");")(r, File, webcrypto, TextEncoder);
-  return { run: args => fn({ ses, expected: { ...identity, sha256: hash(source) }, ...args }), calls };
+  const fn = new Function("r", "File", "crypto", "TextEncoder", SOURCE_FINGERPRINT_PRELUDE + "return (" + snippet("import_ses.js") + ");")(r, File, webcrypto, TextEncoder);
+  return { run: args => fn({ ses, expected: { ...identity, fingerprint: fingerprint(source) }, ...args }), calls };
 }
 
 test("default routing uses one job and one optimizer thread, discarding stale sessions", async () => {
@@ -104,6 +109,57 @@ test("edits made while routing invalidate the import without deleting copper", a
   assert.deepEqual(f.calls, []);
 });
 
+test("snapshot preserves raw source and SHA while publishing a versioned design fingerprint", async () => {
+  const r = {
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => doc },
+    dmt_Pcb: { getCurrentPcbInfo: async () => ({ uuid: doc.uuid, parentProjectUuid: doc.parentProjectUuid }) },
+    sys_FileManager: { getDocumentSource: async () => source },
+  };
+  const fn = new Function("r", "crypto", "TextEncoder", SOURCE_FINGERPRINT_PRELUDE +
+    "return (" + snippet("snapshot_document.js") + ");")(r, webcrypto, TextEncoder);
+  const result = await fn({ withSource: true, expected: identity });
+  assert.equal(result.source, source);
+  assert.equal(result.sha256, hash(source));
+  assert.equal(result.rawSha256, hash(source));
+  assert.deepEqual(result.fingerprint, fingerprint(source));
+});
+
+test("new export client, time and version are accepted by the design guard", async () => {
+  const fresh = source.replace('"client":"export-a"', '"client":"export-b"')
+    .replace('"updateTime":1', '"updateTime":987').replace('"version":"1"', '"version":"987"');
+  assert.notEqual(hash(fresh), hash(source));
+  const f = importFixture({ currentSource: fresh });
+  await f.run({});
+  assert.equal(f.calls.filter(c => c[0] === "import").length, 1);
+});
+
+test("real line, component and unknown DOCHEAD changes are rejected before deletion", async () => {
+  for (const [before, after] of [['"x1":10', '"x1":11'], ['"x":100', '"x":101'], ['"futureFlag":1', '"futureFlag":2']]) {
+    const f = importFixture({ currentSource: source.replace(before, after) });
+    await assert.rejects(f.run({}), /content changed/);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test("DOCHEAD UUID or docType mismatch is rejected even if the editor identity appears unchanged", async () => {
+  for (const [before, after] of [['"uuid":"pcb-2"', '"uuid":"other"'], ['"docType":"PCB"', '"docType":"SCH"']]) {
+    const f = importFixture({ currentSource: source.replace(before, after) });
+    await assert.rejects(f.run({}), /DOCHEAD/);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test("legacy raw SHA and unknown fingerprint policies are not accepted as design guards", async () => {
+  for (const expected of [
+    { ...identity, sha256: hash(source) },
+    { ...identity, fingerprint: { ...fingerprint(source), strategy: "ignore-all-metadata-v0" } },
+  ]) {
+    const f = importFixture();
+    await assert.rejects(f.run({ expected }), /versioned design fingerprint/);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
 test("a tab switch during source validation is caught before deletion", async () => {
   const f = importFixture({ switchAfterRead: true });
   await assert.rejects(f.run({}), /Active PCB changed/);
@@ -157,7 +213,7 @@ test("SES import keeps a 5mil pad escape alongside a 9.5mil trunk on the same ne
       return { identity };
     }
     assert.fail("Import must not normalize widths: " + name);
-  }, { ses: mixed, expected: { ...identity, sha256: hash(source) } });
+  }, { ses: mixed, expected: { ...identity, fingerprint: fingerprint(source) } });
   assert.deepEqual(helpers, ["import_ses.js", "snapshot_document.js"]);
   assert.equal(f.calls.find(call => call[0] === "import")[1], mixed);
   assert.deepEqual(result.widths, { "5": 1, "9.5": 1 });

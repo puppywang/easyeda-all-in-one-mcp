@@ -20,7 +20,12 @@ async (a) => {
   if (identity.projectUuid !== after.projectUuid || identity.documentUuid !== after.documentUuid) {
     throw new Error("Active PCB changed during the snapshot.");
   }
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
-  const sha256 = [...new Uint8Array(digest)].map(v => v.toString(16).padStart(2, "0")).join("");
-  return { identity, source, sha256 };
+  const normalized = normalizePcbSource(source, identity.documentUuid);
+  const hash = async text => {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map(v => v.toString(16).padStart(2, "0")).join("");
+  };
+  const rawSha256 = await hash(source);
+  const fingerprint = { strategy: pcbSourceHashStrategy, sha256: await hash(normalized) };
+  return { identity, source, sha256: rawSha256, rawSha256, fingerprint };
 }

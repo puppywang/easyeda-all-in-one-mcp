@@ -2,8 +2,10 @@ async (a) => {
   if (typeof a.ses !== "string" || !/^\s*\(session\b/i.test(a.ses) || !/\(routes\b/.test(a.ses)) {
     throw new Error("Invalid SES; no PCB copper was removed.");
   }
-  if (!a.expected?.projectUuid || !a.expected?.documentUuid || !a.expected?.sha256) {
-    throw new Error("A PCB snapshot and identity are required before importing routing.");
+  if (!a.expected?.projectUuid || !a.expected?.documentUuid ||
+      a.expected?.fingerprint?.strategy !== pcbSourceHashStrategy ||
+      !/^[a-f0-9]{64}$/.test(a.expected.fingerprint.sha256 || "")) {
+    throw new Error("A PCB snapshot with the current versioned design fingerprint and identity is required before importing routing.");
   }
   const assertTarget = async () => {
     const doc = await r.dmt_SelectControl.getCurrentDocumentInfo();
@@ -15,9 +17,10 @@ async (a) => {
   let source = await r.sys_FileManager.getDocumentSource();
   if (source && typeof source.text === "function") source = await source.text();
   if (typeof source !== "string") throw new Error("Cannot verify current PCB source; no copper was removed.");
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  const normalized = normalizePcbSource(source, a.expected.documentUuid);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(normalized));
   const hash = [...new Uint8Array(digest)].map(v => v.toString(16).padStart(2, "0")).join("");
-  if (hash !== a.expected.sha256) throw new Error("PCB content changed after routing was exported; no copper was removed.");
+  if (hash !== a.expected.fingerprint.sha256) throw new Error("PCB content changed after routing was exported; no copper was removed.");
   await assertTarget();
 
   // DSN preparation strips wiring, so a successful SES replaces existing copper, preserving pours and outline.
