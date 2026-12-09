@@ -14,7 +14,7 @@ function fixture(t, options = {}) {
   writeFileSync(file, previous);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const part = (id, designator) => ({ primitiveId: id, componentType: "part", designator, name: "100nF",
-    x: 100, y: 200, rotation: 90, uniqueId: "uid-" + id });
+    x: 100, y: 200, rotation: 90, uniqueId: "uid-" + id, ...options.partProperties?.[id] });
   const values = { p1: [part("c1", "R1")], p2: [part("c2", options.duplicateRef ? "R1" : "C1")] };
   let current = { uuid: "pcb2", parentProjectUuid: "project", documentType: 3 }, sourceSerial = 0, sourceChanged = false;
   const opened = [], queried = [];
@@ -105,6 +105,43 @@ test("the final unterminated record remains in the full source change guard", as
   const f = fixture(t, { finalText: true, omitFinalDelimiter: true, changeFinalText: true }), result = await f.run();
   assert.equal(result.ok, false); assert.match(result.error, /source changed/);
   assert.equal(result.preserved, true); assert.equal(result.restored, true);
+});
+
+test("native property templates resolve values while preserving the authored name", async t => {
+  const f = fixture(t, { partProperties: {
+    c1: { name: "={Value}", otherProperty: { Value: "22uF" } },
+    c2: { name: "={Manufacturer Part}", manufacturerId: "TX4113" }
+  } }), result = await f.run();
+  assert.equal(result.ok, true);
+  const rows = JSON.parse(readFileSync(f.file, "utf8"));
+  assert.deepEqual(rows.map(row => [row.name, row.value]), [["={Value}", "22uF"], ["={Manufacturer Part}", "TX4113"]]);
+});
+
+test("explicit scalar values take priority, including zero, and known templates can appear in value", async t => {
+  const f = fixture(t, { partProperties: {
+    c1: { name: "fallback", value: 0, otherProperty: { Value: "22uF" } },
+    c2: { name: "display", value: "={Manufacturer Part}", manufacturerId: "CH217K" }
+  } }), result = await f.run();
+  assert.equal(result.ok, true);
+  assert.deepEqual(JSON.parse(readFileSync(f.file, "utf8")).map(row => row.value), ["0", "CH217K"]);
+});
+
+test("embedded templates, expressions and inherited property names are not evaluated", async t => {
+  const f = fixture(t, { partProperties: {
+    c1: { name: "text ={Value}", otherProperty: { Value: "22uF" } },
+    c2: { name: "={constructor}", otherProperty: {} }
+  } }), result = await f.run();
+  assert.equal(result.ok, true);
+  assert.deepEqual(JSON.parse(readFileSync(f.file, "utf8")).map(row => row.value), ["text ={Value}", "={constructor}"]);
+});
+
+test("unknown or non-scalar template properties safely retain the original name", async t => {
+  const f = fixture(t, { partProperties: {
+    c1: { name: "={Missing}", otherProperty: { Value: "22uF" } },
+    c2: { name: "={Value}", otherProperty: { Value: { expression: "do not execute" } } }
+  } }), result = await f.run();
+  assert.equal(result.ok, true);
+  assert.deepEqual(JSON.parse(readFileSync(f.file, "utf8")).map(row => row.value), ["={Missing}", "={Value}"]);
 });
 
 test("missing second page preserves an existing complete schematic", async t => {

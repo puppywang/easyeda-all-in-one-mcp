@@ -63,6 +63,19 @@ export async function readSchematicPage(r, expected) {
   };
   const get = (object, field, suffix) => typeof object["getState_" + suffix] === "function"
     ? object["getState_" + suffix]() : object[field];
+  const componentValue = (c, name) => {
+    const scalar = value => typeof value === "string" && value.trim() ? value
+      : typeof value === "number" && Number.isFinite(value) ? String(value) : null;
+    const value = scalar(get(c, "value", "Value")) ?? scalar(name);
+    if (value === null) return "";
+    const template = /^=\{([^{}]+)\}$/.exec(value);
+    if (!template) return value;
+    const key = template[1], properties = get(c, "otherProperty", "OtherProperty");
+    const property = properties && typeof properties === "object" && !Array.isArray(properties) && Object.hasOwn(properties, key)
+      ? scalar(properties[key]) : null;
+    return property ?? (key === "Manufacturer Part" ? scalar(get(c, "manufacturerId", "ManufacturerId")) : null)
+      ?? scalar(name) ?? "";
+  };
   const stable = value => JSON.stringify(value, (_key, item) => item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.keys(item).sort().map(k => [k, item[k]])) : item);
   const C = r.sch_PrimitiveComponent;
@@ -118,7 +131,8 @@ export async function readSchematicPage(r, expected) {
         throw new Error("A non-part primitive appeared in the filtered component query.");
       const pins = await C.getAllPinsByPrimitiveId(get(c, "primitiveId", "PrimitiveId"));
       if (!Array.isArray(pins)) throw new Error("Schematic component pins are unavailable.");
-      return { designator: get(c, "designator", "Designator"), name: get(c, "name", "Name"),
+      const name = get(c, "name", "Name");
+      return { designator: get(c, "designator", "Designator"), name, value: componentValue(c, name),
         x: get(c, "x", "X"), y: get(c, "y", "Y"), pageUuid: expected.pageUuid,
         pins: pins.map(p => ({ num: get(p, "pinNumber", "PinNumber") ?? p.number,
           x: get(p, "x", "X"), y: get(p, "y", "Y") })) };
