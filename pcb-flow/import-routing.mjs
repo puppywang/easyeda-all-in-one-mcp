@@ -22,10 +22,12 @@ export async function importRoutedSession(run, args) {
   const currentGate = routeImportGate({ ...router, violations: checked.summary.newCount, evidence: checked.summary });
   if (!currentGate.pass) throw new Error(currentGate.reason);
   const imported = await run("import_ses.js", { ...pageArgs, ses: checked.sesText,
-    routingProof: { ...checked.proof, incomplete: router.incomplete } });
+    routingProof: { ...checked.proof, incomplete: router.incomplete,
+      ...(router.validation?.required ? { validationRequired: true, validation: router.validation } : {}) } });
   await run("snapshot_document.js", { expected: {
     projectUuid: args.expected.projectUuid, documentUuid: args.expected.documentUuid,
   } });
   // A validated route may contain short 5mil escapes and a wider trunk on the same net. Preserve that geometry.
-  return { ...imported, widthPolicy: "ses", evidence: checked.summary, evidenceFile: checked.evidenceFile };
+  return { ...imported, widthPolicy: "ses", evidence: checked.summary, evidenceFile: checked.evidenceFile,
+    ...(router.validation?.required ? { validation: router.validation } : {}) };
 }

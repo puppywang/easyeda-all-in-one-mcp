@@ -119,6 +119,17 @@ export function routeImportGate(run) {
     }
     if (!clearanceGatePass(run)) add("CLEARANCE_EVIDENCE_REJECTED",
       run.evidence?.error || "The bound physical-violation evidence did not pass.");
+    if (run.validation?.required === true) {
+      const v = run.validation, isHash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+      if (v.pass !== true || v.schema !== "usb3-route-validation/v1" ||
+        v.layered?.pass !== true || v.copper?.pass !== true || v.layered.pairCount !== 20 ||
+        v.layered.pathComparisonCount !== 21 || v.layered.txChannelCount !== 5 ||
+        ![v.policySha256, v.sidecarSha256, v.jobSha256, v.inputDsnSha256, v.outputSesSha256,
+          v.reports?.layered?.sha256, v.reports?.copper?.sha256].every(isHash) ||
+        v.inputDsnSha256 !== run.evidence?.inputDsnSha256 || v.outputSesSha256 !== run.evidence?.outputSesSha256) {
+        add("INDEPENDENT_VALIDATION_REQUIRED", "The original job requires complete bound USB endpoint-path and copper audit evidence.");
+      }
+    }
   }
   return { pass: reasons.length === 0, reasons, ...(reasons.length ? { reason: reasons.map(r => r.message).join(" ") } : {}) };
 }

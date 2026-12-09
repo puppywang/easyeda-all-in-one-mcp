@@ -115,6 +115,16 @@ export async function verifySesImportProof(ses, proof) {
                c.baselineCount === 0 && c.outputCount === 0)) {
     throw new Error("Only a verified violation set difference or legacy absolute zero clearance can be imported.");
   }
+  if (proof.validationRequired === true || proof.validation) {
+    const v = proof.validation;
+    if (proof.validationRequired !== true || v?.required !== true || v.pass !== true || v.schema !== "usb3-route-validation/v1" ||
+      v.layered?.pass !== true || v.copper?.pass !== true || v.layered.pairCount !== 20 ||
+      v.layered.pathComparisonCount !== 21 || v.layered.txChannelCount !== 5 ||
+      ![v.policySha256, v.sidecarSha256, v.jobSha256, v.reports?.layered?.sha256, v.reports?.copper?.sha256].every(isHash) ||
+      v.inputDsnSha256 !== proof.inputDsnSha256 || v.outputSesSha256 !== proof.outputSesSha256) {
+      throw new Error("The job requires bound independent endpoint-path validation before importing SES.");
+    }
+  }
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ses));
   const actual = [...new Uint8Array(digest)].map(v => v.toString(16).padStart(2, "0")).join("");
   if (actual !== proof.outputSesSha256) throw new Error("SES text differs from the verified routing artifact; no copper was removed.");

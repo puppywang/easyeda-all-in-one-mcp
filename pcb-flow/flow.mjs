@@ -24,6 +24,7 @@ import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRE
 import { ROUTING_CLEAR_PRELUDE } from "./routing-clear.mjs";
 import { inspectRouteEvidence, parseRouterClearanceLog, ROUTE_IMPORT_PROOF_PRELUDE } from "./route-evidence.mjs";
 import { saveRouteJob, loadRouteJob } from "./route-job.mjs";
+import { captureRouteValidation, inspectRouteValidation } from "./route-validation.mjs";
 import { createStitchFlow, STITCH_PRELUDE } from "./stitch-flow.mjs";
 import { createSchematicSnapshotReader } from "./schematic-snapshot.mjs";
 
@@ -359,6 +360,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
       if (before.folder) writeFileSync(join(before.folder, "input_raw.dsn"), text);
       await py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
       const preparedDsn = readFileSync(w(dir, `${tag}.dsn`));
+      const validation = captureRouteValidation({ workDir: dir, spec: s, dsnBytes: preparedDsn });
       const expectedInputSha256 = createHash("sha256").update(preparedDsn).digest("hex");
       const sesPath = w(dir, `${tag}.ses`);
       rmSync(sesPath, { force: true });
@@ -374,6 +376,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         if (scoring.error) warn.push(`free-router score unavailable (${scoring.error}); runs ranked by unrouted / violations / vias`);
       }
       const best = pickBest(runs);
+      if (validation) for (const result of runs) result.validation = { required: true, pass: false, policySha256: validation.policySha256 };
       const evidenceFile = sesPath + ".violations.json";
       if (runs.length > 1) {
         if (best.sesTxt) writeFileSync(sesPath, best.sesTxt); // keep failed/time-limited output for diagnosis only
@@ -384,7 +387,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         seconds: (Date.now() - t0) / 1000, incomplete: best.incomplete, vias: best.vias, clearanceViolations: best.violations,
         clearanceViolationsTotal: best.totalViolations, preExistingViolations: best.preExistingViolations,
         preExistingReported: best.preExistingReported, evidence: { ...best.evidence, evidenceFile }, evidenceFile,
-        importGate: routeImportGate(best),
+        importGate: routeImportGate(best), ...(best.validation ? { validation: best.validation } : {}),
         dsn: w(dir, `${tag}.dsn`),
         ...(typeof best.score === "number" ? { score: best.score, scoreRoute: best.scoreRoute, gate: best.gate } : {}),
         ses: sesPath, routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params,
@@ -395,7 +398,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
       if (warn.length) res.warnings = warn;
       if (created) res.floorplanCreated = created;
       if (before.backup) res.backup = before.backup;
-      res.job = saveRouteJob({ folder: before.folder, before, dsnBytes: preparedDsn, router: best });
+      res.job = saveRouteJob({ folder: before.folder, before, dsnBytes: preparedDsn, router: best, validation });
       if (doImport && !res.importGate.pass) {
         res.importBlocked = `${res.importGate.reason} The PCB was not modified.`;
       } else if (doImport) {
@@ -409,10 +412,12 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
       return res;
     },
 
-    async importRouting({ jobPath, jobSha256, keepExisting = false }) {
+    async importRouting({ jobPath, jobSha256, keepExisting = false, validationPath, validationSha256 }) {
       const job = loadRouteJob(jobPath, jobSha256);
       try {
-        const imported = await importRoutedSession(run, { ...job.artifacts, router: job.router, clear: !keepExisting,
+        const validation = inspectRouteValidation({ job, jobSha256, validationPath, validationSha256 });
+        const router = validation ? { ...job.router, validation } : job.router;
+        const imported = await importRoutedSession(run, { ...job.artifacts, router, clear: !keepExisting,
           expected: { ...job.target, fingerprint: job.fingerprint } });
         return { job: { file: jobPath, sha256: jobSha256 }, backup: job.backup, imported };
       } catch (e) {
@@ -446,7 +451,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
       const best = rows[0];
       const bestRouter = best && { ok: best.routed, incomplete: best.incomplete, violations: best.clearanceViolations,
         totalViolations: best.clearanceViolationsTotal, preExistingViolations: best.preExistingViolations,
-        preExistingReported: best.preExistingReported, evidence: best.evidence, gate: best.gate };
+        preExistingReported: best.preExistingReported, evidence: best.evidence, gate: best.gate, validation: best.validation };
       if (!best || !canImportRoute(bestRouter)) {
         return { ranking: rows, importBlocked: "No candidate passed the routing gate; no SES was imported." };
       }

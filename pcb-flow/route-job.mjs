@@ -3,12 +3,13 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { routeExecutionFields } from "./router-runtime.mjs";
+import { saveRouteValidation } from "./route-validation.mjs";
 
 export const ROUTE_JOB_SCHEMA = "easyeda-route-job/v1";
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const isHash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
-export function saveRouteJob({ folder, before, dsnBytes, router }) {
+export function saveRouteJob({ folder, before, dsnBytes, router, validation }) {
   folder = resolve(folder);
   mkdirSync(folder, { recursive: true });
   const dsnPath = join(folder, "input_prepared.dsn"), sesPath = join(folder, "output.ses");
@@ -18,15 +19,17 @@ export function saveRouteJob({ folder, before, dsnBytes, router }) {
   if (typeof router.evidenceText === "string") writeFileSync(evidenceFile, router.evidenceText, { encoding: "utf8", flag: "wx" });
   const job = { schema: ROUTE_JOB_SCHEMA, created: new Date().toISOString(),
     target: before.identity, fingerprint: before.fingerprint, backup: before.backup,
-    artifacts: { dsnPath, sesPath, evidenceFile },
+    artifacts: { dsnPath, sesPath, evidenceFile }, validation: saveRouteValidation(folder, validation),
     router: { engine: router.engine, version: router.version, seed: router.seed,
       ok: router.ok, ...routeExecutionFields(router), incomplete: router.incomplete, violations: router.violations,
       totalViolations: router.totalViolations, preExistingViolations: router.preExistingViolations,
-      preExistingReported: router.preExistingReported, gate: router.gate,
+      preExistingReported: router.preExistingReported, gate: router.gate, validation: router.validation,
       evidence: { ...router.evidence, evidenceFile } } };
   const file = join(folder, "route-job.json"), bytes = Buffer.from(JSON.stringify(job, null, 2), "utf8");
   writeFileSync(file, bytes, { flag: "wx" });
-  return { file, sha256: hash(bytes), schema: ROUTE_JOB_SCHEMA };
+  return { file, sha256: hash(bytes), schema: ROUTE_JOB_SCHEMA,
+    ...(job.validation ? { validation: { required: true, policySha256: job.validation.policySha256,
+      workDir: job.validation.workDir, inputs: job.validation.inputs } } : {}) };
 }
 
 export function loadRouteJob(jobPath, jobSha256) {

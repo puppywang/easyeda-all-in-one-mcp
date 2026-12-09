@@ -1753,8 +1753,11 @@ flowTool("pcb_flow_route_dsn", "Route a Specctra DSN file (no editor)",
 flowTool("pcb_flow_import_routing", "Import a previously verified routing job",
   "Import the original job returned by pcb_flow_autoroute(doImport:false), without rerouting. Requires its original jobPath and jobSha256. " +
   "Revalidate the saved job, full source backup, original project/PCB/design fingerprint, DSN/SES hashes and physical violation difference. " +
+  "A job with a frozen floorplan.route_validation policy also requires its reviewed validation sidecar and report hashes; endpoint lengths/types are recomputed before dispatch. " +
   "Preserves per-segment widths and pour definitions; refuses changed or incomplete jobs before editor mutation.",
   { jobPath: z.string().describe("the returned job.file"), jobSha256: z.string().regex(/^[a-f0-9]{64}$/).describe("the original returned job.sha256"),
+    validationPath: z.string().min(1).optional().describe("immutable USB route-validation sidecar for a job that requires independent audits"),
+    validationSha256: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("original reviewed sidecar SHA-256"),
     keepExisting: z.boolean().optional() },
   (o) => flow.importRouting(o));
 
@@ -1765,6 +1768,7 @@ flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "(lower is better; same metrics as `free-router bench`) and every run. doImport=false keeps failed/unknown evidence as diagnostics with importGate, " +
   "and saves the original PCB source/fingerprint plus immutable routing artifacts in job.file/job.sha256 for pcb_flow_import_routing. " +
   "Physical clearance uses a complete input/output identity set difference bound to both artifact SHA-256 hashes; nonzero counts without proof block import. " +
+  "An explicit floorplan.route_validation policy is frozen with board/schematic/rules/mapping inputs into the new job and blocks automatic import until independent audits are supplied. " +
   "Before importing, saves the full live PCB source + input DSN, checks the routing gate, and verifies the same project, PCB and unchanged content. " +
   "Importing first deletes source-verified free copper tracks/arcs/vias/fills/normal polylines and checks for residual copper and protected-record changes. " +
   "Pour definitions, Regions, footprint primitives, outline and silkscreen stay. " +
