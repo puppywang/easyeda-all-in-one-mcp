@@ -7,7 +7,7 @@
 // floorplan.json keys: board_half, edge_margin, clearance, barrier[x0,x1] (optional isolation strip),
 //   bus_nets (nets of the left domain), fixed {des:{x,y,rot}}, weights, t_start, t_end,
 //   net_rules {default|<net>: {width, clearance}}, pours [{net, x0, x1}],
-//   stitch [{net, x_range, count, min_spacing}], silk {pin_label_connector},
+//   stitch {net, planeLayers, targets:[{id,ref,pad,connectPad,traceWidth?,candidates?}], ...}, silk {pin_label_connector},
 //   constraints [...] (accepted free-router rules: near / orient / keepout / reserve_channel / diff_pair / plane_fanout),
 //   optimize {lock, free} (parts pcb_flow_optimize must not / may move)
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
@@ -24,6 +24,7 @@ import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRE
 import { ROUTING_CLEAR_PRELUDE } from "./routing-clear.mjs";
 import { inspectRouteEvidence, parseRouterClearanceLog, ROUTE_IMPORT_PROOF_PRELUDE } from "./route-evidence.mjs";
 import { saveRouteJob, loadRouteJob } from "./route-job.mjs";
+import { createStitchFlow, STITCH_PRELUDE } from "./stitch-flow.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -155,7 +156,8 @@ const runSummary = (r) => ({ seed: r.seed, routed: r.ok, incomplete: r.incomplet
 // cdpSend(method, params) sends a raw CDP command (used for the Shift+B pour rebuild hotkey).
 export function makeFlow({ evalFn, cdpSend }) {
   async function run(name, args = {}) {
-    const prelude = (["import_ses.js", "clear_routing.js", "apply_place.js"].includes(name) ? ROUTING_CLEAR_PRELUDE
+    const prelude = (["stitch_read.js", "stitch_execute.js"].includes(name) ? STITCH_PRELUDE
+      : ["import_ses.js", "clear_routing.js", "apply_place.js"].includes(name) ? ROUTING_CLEAR_PRELUDE
       : name === "snapshot_document.js" ? SOURCE_FINGERPRINT_PRELUDE : "") +
       (name === "import_ses.js" ? ROUTE_IMPORT_PROOF_PRELUDE : "");
     const src = `async () => { const r = window._EXTAPI_ROOT_; if (!r) return { __error: "no _EXTAPI_ROOT_" };
@@ -546,18 +548,9 @@ export function makeFlow({ evalFn, cdpSend }) {
       return { placed: plan.filter((p) => !p.failed).length, failed: plan.filter((p) => p.failed).map((p) => p.text), applied };
     },
 
-    async stitch(dir) {
-      await ensureFloorplan(dir);
-      writeFileSync(w(dir, "tracks.json"), JSON.stringify(await run("read_tracks.js")));
-      await flow.readBoard(dir);
-      const { text } = await run("export_dsn.js");
-      writeFileSync(w(dir, "stitch_raw.dsn"), text);
-      const log = await py(dir, "stitch.py", [w(dir, "tracks.json"), w(dir, "board.json"), w(dir, "stitch_raw.dsn"), join(dir, "floorplan.json"), w(dir, "stitch_plan.json")]);
-      const vias = JSON.parse(readFileSync(w(dir, "stitch_plan.json"), "utf-8"));
-      const created = await run("add_vias.js", { vias });
-      // pours were filled before these vias existed: refill, or DRC reports pour-to-via clearance errors
-      const rebuild = vias.length ? await flow.rebuildPours() : null;
-      return { log: log.trim(), created, rebuild };
+    async stitch(dir, options = {}) {
+      if (!options.transactionId) await ensureFloorplan(dir);
+      return createStitchFlow({ run, snapshotDocument, readSpec: spec })(dir, options);
     },
 
     async drc() {

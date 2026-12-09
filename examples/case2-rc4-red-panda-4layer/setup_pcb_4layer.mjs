@@ -10,6 +10,9 @@ const ENV_OVERRIDES = {};
 
 const DIR = import.meta.dirname;
 const WORK_DIR = path.join(DIR, "pcb_work");
+// An explicit net/pad target specification replaces historical count/x_range placement.
+const STITCH_CONFIG = process.env.PCB_STITCH_CONFIG
+  ? JSON.parse(readFileSync(process.env.PCB_STITCH_CONFIG, "utf8")) : null;
 
 function createMcpClient() {
   const child = spawn(process.execPath, [MCP_ENTRY], {
@@ -261,10 +264,7 @@ async function main() {
         { net: "GND", layers: [15], x0: -1830, x1: 1830, y0: -1240, y1: 1240 },
         { net: "+3V3", layers: [16], x0: -1830, x1: 1830, y0: -1240, y1: 1240 },
       ],
-      stitch: [
-        { net: "GND", x_range: [-1400, 1400], count: 8, min_spacing: 250 },
-        { net: "+3V3", x_range: [-1200, 800], count: 4, min_spacing: 250 },
-      ],
+      ...(STITCH_CONFIG ? { stitch: STITCH_CONFIG } : {}),
     };
     writeFileSync(path.join(WORK_DIR, "floorplan.json"), JSON.stringify(floorplan, null, 2), "utf8");
 
@@ -279,16 +279,30 @@ async function main() {
     const pours = await mcp.callTool("pcb_flow_pours", { workDir: WORK_DIR });
     console.log("pcb_flow_pours (Inner1 GND + Inner2 +3V3):", JSON.stringify(pours));
 
-    const stitch = await mcp.callTool("pcb_flow_stitch", { workDir: WORK_DIR });
-    console.log("pcb_flow_stitch:", JSON.stringify(stitch));
-
     // Autoroute with the built-in Freerouting 2.6 native CLI (downloaded and verified on first use)
     try {
       const ar = await mcp.callTool("pcb_flow_autoroute", { workDir: WORK_DIR, passes: 25, timeoutSec: 300 }, 330000);
       console.log("pcb_flow_autoroute:", JSON.stringify(ar));
+      if (!ar.imported) throw new Error(ar.importBlocked || "The routed session was not imported.");
     } catch (e) {
       console.log("pcb_flow_autoroute check:", e.message);
+      throw e;
     }
+
+    if (STITCH_CONFIG) {
+      // Route import replaces old vias. Plan against the actual final traces and newly rebuilt planes.
+      await mcp.callTool("pcb_flow_rebuild_pours");
+      const plan = await mcp.callTool("pcb_flow_stitch", { workDir: WORK_DIR, dryRun: true }, 240000);
+      console.log("pcb_flow_stitch plan:", JSON.stringify(plan));
+      if (plan.state !== "planned" || !plan.pass) throw new Error("Stitch plan has unresolved targets; nothing was applied.");
+      let applied = await mcp.callTool("pcb_flow_stitch", { workDir: WORK_DIR, dryRun: false,
+        planPath: plan.planPath, planSha256: plan.planSha256 }, 240000);
+      for (let poll = 0; applied.running === true && poll < 12; poll++)
+        applied = await mcp.callTool("pcb_flow_stitch", { workDir: WORK_DIR, transactionId: applied.transactionId }, 45000);
+      console.log("pcb_flow_stitch execution:", JSON.stringify(applied));
+      if (applied.state !== "applied" || !applied.pass)
+        throw new Error("Stitching did not complete successfully; retain transaction " + applied.transactionId + " for reconciliation.");
+    } else console.log("Stitching skipped: provide PCB_STITCH_CONFIG with actual pad/via targets to enable it.");
 
     const pcbDrc = await mcp.callTool("pcb_flow_drc");
     console.log("pcb_flow_drc:", JSON.stringify(pcbDrc));

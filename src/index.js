@@ -1795,10 +1795,20 @@ flowTool("pcb_flow_silk", "Auto-place silkscreen labels",
   "(bottom silk as fallback for connector pin labels, see floorplan.silk.pin_label_connector).",
   { workDir }, ({ workDir }) => flow.silk(workDir));
 
-flowTool("pcb_flow_stitch", "Add stitching vias",
-  "Place floorplan.stitch vias for each pour net at legal sites nearest that net's pads (clear of pads/tracks/vias/bodies/edge), " +
-  "then rebuild the pours so they clear the new vias.",
-  { workDir }, ({ workDir }) => flow.stitch(workDir));
+flowTool("pcb_flow_stitch", "Plan or apply connected return vias",
+  "Default dryRun:true reads the actual PCB, footprint geometry, native manufacturing limits and filled planes; " +
+  "plans floorplan.stitch explicit ref/pad or current nearViaId targets with optional short pad-to-via connections. " +
+  "Returns state:planned, executed:false, per-target results, planPath and planSha256. " +
+  "Apply with dryRun:false plus that planPath/hash; the current source, pads, footprints, rules and poured geometry must still match. " +
+  "Every target must pass. A target throughPad permission requires reviewed candidates and the exact current undrilled GND SMD pad; " +
+  "it exempts only that pad and its explicitly permitted owner body, with the complete via copper contained in the pad. " +
+  "Execution records only its own IDs, rebuilds pours, requires zero geometric DRC and no new connectivity identities, " +
+  "and rolls back its own primitives on failure. A running transaction is not completion: poll with transactionId; " +
+  "rollback:true plus transactionId/planSha256 explicitly rolls back an applied unchanged transaction. No write is replayed. " +
+  "All coordinates and dimensions are mil. Legacy count/x_range placement is not supported.",
+  { workDir, dryRun: z.boolean().optional(), planPath: z.string().optional(), planSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    transactionId: z.string().optional(), rollback: z.boolean().optional() },
+  ({ workDir, ...options }) => flow.stitch(workDir, options));
 
 flowTool("pcb_flow_drc", "DRC summary", "Run pcb_Drc.check and return error categories with counts and up to 3 example messages each, with the real values filled in: " +
   "objects (type, net, id), actual vs required distance, position in mil, layer and the primitive ids, " +
