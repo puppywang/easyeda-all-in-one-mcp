@@ -74,11 +74,13 @@ export async function readSchematicPage(r, expected) {
     if (typeof source !== "string" || !source) throw new Error("Schematic source is unavailable.");
     const records = [], componentIds = [];
     let headers = 0;
-    for (const line of source.split(/\r?\n/).filter(value => value.trim())) {
-      const at = line.indexOf("||");
-      if (at < 0 || !line.endsWith("|")) throw new Error("Unsupported schematic source record.");
+    const lines = source.split(/\r?\n/).filter(value => value.trim());
+    for (const [index, line] of lines.entries()) {
+      const at = line.indexOf("||"), terminated = line.endsWith("|");
+      // The live SDK omits the delimiter after the final complete record. Do not accept a truncated body or middle record.
+      if (at < 0 || (!terminated && index !== lines.length - 1)) throw new Error("Unsupported schematic source record.");
       const header = JSON.parse(line.slice(0, at).replace(/^\uFEFF/, ""));
-      const body = JSON.parse(line.slice(at + 2, -1));
+      const body = JSON.parse(line.slice(at + 2, terminated ? -1 : undefined));
       if (header.type === "DOCHEAD") {
         headers++;
         if (body.docType !== "SCH_PAGE" || body.uuid !== expected.pageUuid)

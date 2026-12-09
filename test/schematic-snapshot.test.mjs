@@ -34,8 +34,12 @@ function fixture(t, options = {}) {
           updateTime: serial, version: String(serial), editVersion: "4.1.126" }],
         ...(values[current.uuid] || []).map(c => [{ type: "COMPONENT", id: c.primitiveId }, { x: c.x, y: c.y }])
       ];
-      if (sourceChanged) rows.push([{ type: "LINE", id: "new-wire" }, { startX: 1, endX: 2 }]);
-      return rows.map(([h, b]) => JSON.stringify(h) + "||" + JSON.stringify(b) + "|").join("\n");
+      if (sourceChanged && options.changeSource) rows.push([{ type: "LINE", id: "new-wire" }, { startX: 1, endX: 2 }]);
+      if (options.finalText) rows.push([{ type: "TEXT", ticket: 2, id: "label" },
+        { value: "Power | notes\\nSecond line", x: sourceChanged ? 21 : 20, y: 30, futureField: "retained" }]);
+      const source = rows.map(([h, b], index) => JSON.stringify(h) + "||" + JSON.stringify(b) +
+        (options.missingMiddleDelimiter && index === 0 ? "" : "|")).join("\n");
+      return options.truncateFinalBody ? source.slice(0, -2) : options.omitFinalDelimiter ? source.slice(0, -1) : source;
     } },
     sch_PrimitiveComponent: {
       getAll: async (type, allPages) => {
@@ -46,7 +50,7 @@ function fixture(t, options = {}) {
       getAllPrimitiveId: async () => options.emptyPage === current.uuid ? [] : (values[current.uuid] || []).map(c => c.primitiveId),
       getAllPinsByPrimitiveId: async () => {
         if (options.missingPins) return null;
-        if (options.changeSource) sourceChanged = true;
+        if (options.changeSource || options.changeFinalText) sourceChanged = true;
         if (options.hijack) current = { uuid: "external-page", parentProjectUuid: "other-project", documentType: 1 };
         return [{ pinNumber: "1", x: 110, y: 200 }];
       }
@@ -77,6 +81,30 @@ test("reads both pages of the exact PCB, preserves page-local coordinates, resto
   assert.equal(manifest.sha256, createHash("sha256").update(readFileSync(f.file)).digest("hex"));
   assert.equal(manifest.pages.length, 2);
   assert.ok(manifest.pages.every(p => /^[a-f0-9]{64}$/.test(p.sourceSha256)));
+});
+
+test("a complete final TEXT record without the optional trailing delimiter is captured on both pages", async t => {
+  const f = fixture(t, { finalText: true, omitFinalDelimiter: true }), result = await f.run();
+  assert.equal(result.ok, true); assert.equal(result.complete, true); assert.equal(result.restored, true);
+  const rows = JSON.parse(readFileSync(f.file, "utf8"));
+  assert.deepEqual(rows.map(row => row.pageUuid), ["p1", "p2"]);
+});
+
+test("a delimiter missing from a non-final record is still rejected", async t => {
+  const f = fixture(t, { finalText: true, missingMiddleDelimiter: true }), result = await f.run();
+  assert.equal(result.ok, false); assert.match(result.error, /Unsupported schematic source record/);
+  assert.equal(result.preserved, true); assert.equal(result.restored, true);
+});
+
+test("a final record with an incomplete JSON body is not mistaken for an omitted delimiter", async t => {
+  const f = fixture(t, { finalText: true, truncateFinalBody: true }), result = await f.run();
+  assert.equal(result.ok, false); assert.equal(result.preserved, true); assert.equal(result.restored, true);
+});
+
+test("the final unterminated record remains in the full source change guard", async t => {
+  const f = fixture(t, { finalText: true, omitFinalDelimiter: true, changeFinalText: true }), result = await f.run();
+  assert.equal(result.ok, false); assert.match(result.error, /source changed/);
+  assert.equal(result.preserved, true); assert.equal(result.restored, true);
 });
 
 test("missing second page preserves an existing complete schematic", async t => {
