@@ -1744,16 +1744,27 @@ flowTool("pcb_flow_router_setup", "Install / check the autorouters",
 
 flowTool("pcb_flow_route_dsn", "Route a Specctra DSN file (no editor)",
   "Run the autorouter on any Specctra .dsn (EasyEDA, KiCad, ...) and write the .ses next to it (or to `ses`). " +
-  "Returns unrouted connections, vias, new clearance violations (pre-existing ones inside footprints are counted separately), " +
-  "and the SES / log paths. Declare power/ground pours as (plane ...) in the DSN, or they are routed as traces.",
+  "Returns unrouted connections, vias, raw clearance totals, verified added violations, importGate and DSN/SES-bound evidence with its file path. " +
+  "Nonzero baselines require complete physical violation sets; raw count subtraction cannot pass the gate. " +
+  "Declare power/ground pours as (plane ...) in the DSN, or they are routed as traces.",
   { dsn: z.string().describe("absolute path of the .dsn"), ses: z.string().optional().describe("output .ses path (default <dsn>.ses)"), ...routeOpts },
   (o) => flow.routeDsn(o));
+
+flowTool("pcb_flow_import_routing", "Import a previously verified routing job",
+  "Import the original job returned by pcb_flow_autoroute(doImport:false), without rerouting. Requires its original jobPath and jobSha256. " +
+  "Revalidate the saved job, full source backup, original project/PCB/design fingerprint, DSN/SES hashes and physical violation difference. " +
+  "Preserves per-segment widths and pour definitions; refuses changed or incomplete jobs before editor mutation.",
+  { jobPath: z.string().describe("the returned job.file"), jobSha256: z.string().regex(/^[a-f0-9]{64}$/).describe("the original returned job.sha256"),
+    keepExisting: z.boolean().optional() },
+  (o) => flow.importRouting(o));
 
 flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "Export Specctra DSN, inject floorplan net_rules, barrier keepout and the pours as planes (floorplan dsn_planes: solid | shared | off), " +
   "run the autorouter headless and import the SES with its per-segment widths preserved. " +
   "Returns unrouted count, vias, clearance violations; with seeds > 1 (or score=true) also the free-router quality score " +
-  "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score. " +
+  "(lower is better; same metrics as `free-router bench`) and every run. doImport=false keeps failed/unknown evidence as diagnostics with importGate, " +
+  "and saves the original PCB source/fingerprint plus immutable routing artifacts in job.file/job.sha256 for pcb_flow_import_routing. " +
+  "Physical clearance uses a complete input/output identity set difference bound to both artifact SHA-256 hashes; nonzero counts without proof block import. " +
   "Before importing, saves the full live PCB source + input DSN, checks the routing gate, and verifies the same project, PCB and unchanged content. " +
   "Importing first deletes source-verified free copper tracks/arcs/vias/fills/normal polylines and checks for residual copper and protected-record changes. " +
   "Pour definitions, Regions, footprint primitives, outline and silkscreen stay. " +

@@ -22,6 +22,8 @@ import { dsnTranslationFromOutline, isNonCentred, requireDsnTranslation } from "
 import { importRoutedSession } from "./import-routing.mjs";
 import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRELUDE } from "./source-fingerprint.mjs";
 import { ROUTING_CLEAR_PRELUDE } from "./routing-clear.mjs";
+import { inspectRouteEvidence, parseRouterClearanceLog, ROUTE_IMPORT_PROOF_PRELUDE } from "./route-evidence.mjs";
+import { saveRouteJob, loadRouteJob } from "./route-job.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -76,8 +78,11 @@ function spawnAsync(exe, args, { timeoutMs, env }) {
   });
 }
 
-async function runRouter(name, runtime, dsn, ses, { passes, timeoutSec, reportPath, optimize = true, params = {}, optimizerThreads = 1 }) {
+async function runRouter(name, runtime, dsn, ses, { passes, timeoutSec, reportPath, optimize = true, params = {}, optimizerThreads = 1, expectedInputSha256 }) {
   const { path: exe, args: prefix = [], version } = typeof runtime === "string" ? { path: runtime } : runtime;
+  const inputAtStart = createHash("sha256").update(readFileSync(dsn)).digest("hex");
+  if (expectedInputSha256 && expectedInputSha256 !== inputAtStart) throw new Error("The DSN changed before routing started; no editor changes were made.");
+  const capturedInputHash = expectedInputSha256 || inputAtStart;
   // the router gets the time budget itself and writes its best result; the hard kill is only a backstop
   const opts = { timeoutMs: (timeoutSec + 30) * 1000,
     env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true", FREEROUTING__USER_DATA_PATH: routerUserData() } };
@@ -89,7 +94,8 @@ async function runRouter(name, runtime, dsn, ses, { passes, timeoutSec, reportPa
       ...(optimize ? [] : ["--router.optimizer.enabled=false"])], opts);
     try {
       const r = JSON.parse(readFileSync(reportPath, "utf-8")).stats;
-      st = { incomplete: r.unrouted, vias: r.vias, violations: r.violations - (r.violations_unfixable || 0) };
+      st = { incomplete: r.unrouted, vias: r.vias, totalViolations: r.violations,
+        preExistingViolations: r.violations_unfixable || 0, preExistingReported: false };
     } catch {}
   } else {
     p = await spawnAsync(exe, [...prefix, "-de", dsn, "-do", ses, `--router.autorouter.max_passes=${passes}`, `--router.job_timeout=${hms(budget)}`,
@@ -97,33 +103,35 @@ async function runRouter(name, runtime, dsn, ses, { passes, timeoutSec, reportPa
       "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true",
       "--profile.allow_telemetry=false", ...routerParamArgs({ ...FREEROUTING_DEFAULTS, ...params,
         max_threads: 1, "optimizer.max_threads": optimizerThreads })], opts);
-    const log = p.stdout || "";
-    const pre = +(log.match(/Board has (\d+) pre-existing clearance/) || [])[1] || 0; // e.g. pads inside one footprint
-    const m = [...log.matchAll(/incomplete connections: (\d+), clearance violations: (\d+)/g)].pop()
-      || [...log.matchAll(/\((\d+) unrouted and (\d+) violations\)/g)].pop();
-    if (m) st = { incomplete: +m[1], violations: +m[2] - pre, preExistingViolations: pre };
+    st = parseRouterClearanceLog(p.stdout || "");
   }
-  const sesTxt = existsSync(ses) ? readFileSync(ses, "utf-8") : "";
+  const checked = inspectRouteEvidence({ dsnPath: dsn, sesPath: ses, totalViolations: st.totalViolations,
+    preExistingViolations: st.preExistingViolations ?? 0, preExistingReported: st.preExistingReported === true,
+    expectedInputSha256: capturedInputHash });
+  const sesTxt = checked.sesText ?? "";
   return { engine: name, version: version || ROUTERS[name].version, ok: p.status === 0 && !p.error && !!sesTxt, timedOut: !!p.error,
     log: p.stdout || "", sesTxt, incomplete: st.incomplete ?? null,
-    vias: st.vias ?? (sesTxt ? (sesTxt.match(/\(via /g) || []).length : null), violations: st.violations ?? null,
-    preExistingViolations: st.preExistingViolations };
+    vias: st.vias ?? (sesTxt ? (sesTxt.match(/\(via /g) || []).length : null), violations: checked.summary.newCount,
+    totalViolations: st.totalViolations ?? null, preExistingViolations: st.preExistingViolations ?? 0,
+    preExistingReported: st.preExistingReported === true, evidence: checked.summary, evidenceFile: checked.evidenceFile,
+    evidenceText: checked.evidenceText };
 }
 
 // Route seed order serially by default. Explicit jobs / optimizerThreads opt into a larger CPU budget.
 // Each run writes <base>_s<k>.ses / .log; a single run writes <base>.ses / .log.
 export async function routeRuns(name, runtime, dsn, base, { seeds = 1, passes, timeoutSec, optimize, params = {},
-  jobs = 1, optimizerThreads = 1 }, runner = runRouter) {
+  jobs = 1, optimizerThreads = 1, expectedInputSha256 }, runner = runRouter) {
   const budget = routingBudget({ jobs, optimizerThreads });
   const n = name === "freerouting" ? Math.max(1, Math.min(16, Math.floor(seeds || 1))) : 1;
   return mapRoutingJobs(Array.from({ length: n }, (_, k) => k), budget.jobs, async (k) => {
     const stem = n === 1 ? base : `${base}_s${k}`;
     const ses = `${stem}.ses`;
     rmSync(ses, { force: true }); // a stale SES from an earlier run must not be imported after a failure
+    rmSync(ses + ".violations.json", { force: true });
     const p = k === 0 ? params : { ...params, [SEED_KEY]: k };
     const t0 = Date.now();
     const r = await runner(name, runtime, dsn, ses, { passes, timeoutSec, optimize, params: p, optimizerThreads: budget.optimizerThreads,
-      reportPath: `${stem}.report.json` });
+      reportPath: `${stem}.report.json`, expectedInputSha256 });
     writeFileSync(`${stem}.log`, r.log);
     return { ...r, seed: n === 1 ? null : k, ses, logPath: `${stem}.log`, seconds: (Date.now() - t0) / 1000 };
   });
@@ -139,14 +147,17 @@ function pickBest(runs) {
 }
 
 const runSummary = (r) => ({ seed: r.seed, routed: r.ok, incomplete: r.incomplete, vias: r.vias, clearanceViolations: r.violations,
+  clearanceViolationsTotal: r.totalViolations, preExistingViolations: r.preExistingViolations,
+  evidence: r.evidence, evidenceFile: r.evidenceFile,
   ...(typeof r.score === "number" ? { score: r.score, scoreRoute: r.scoreRoute, gate: r.gate } : {}), seconds: r.seconds });
 
 // evalFn(src) runs an async-function source in the editor page and returns its value.
 // cdpSend(method, params) sends a raw CDP command (used for the Shift+B pour rebuild hotkey).
 export function makeFlow({ evalFn, cdpSend }) {
   async function run(name, args = {}) {
-    const prelude = ["import_ses.js", "clear_routing.js", "apply_place.js"].includes(name) ? ROUTING_CLEAR_PRELUDE
-      : name === "snapshot_document.js" ? SOURCE_FINGERPRINT_PRELUDE : "";
+    const prelude = (["import_ses.js", "clear_routing.js", "apply_place.js"].includes(name) ? ROUTING_CLEAR_PRELUDE
+      : name === "snapshot_document.js" ? SOURCE_FINGERPRINT_PRELUDE : "") +
+      (name === "import_ses.js" ? ROUTE_IMPORT_PROOF_PRELUDE : "");
     const src = `async () => { const r = window._EXTAPI_ROOT_; if (!r) return { __error: "no _EXTAPI_ROOT_" };
       ${prelude}
       const __fn = (${snippet(name)});
@@ -331,32 +342,44 @@ export function makeFlow({ evalFn, cdpSend }) {
       const name = pickEngine(engine, s);
       const router = await resolveRouter(name); // native by default, explicit local JAR builds stay separate
       const params = { ...(s.router_params || {}), ...(routerParams || {}) };
-      const before = await snapshotDocument(dir, tag, doImport, s.target);
+      const before = await snapshotDocument(dir, tag, true, s.target); // read-only jobs retain their original import proof and backup
       await flow.readBoard(dir);
       const { text } = await run("export_dsn.js");
-      await run("snapshot_document.js", { expected: before.identity });
+      const afterExport = await run("snapshot_document.js", { expected: before.identity, withSource: true });
+      if (afterExport.fingerprint?.sha256 !== before.fingerprint.sha256 || afterExport.fingerprint?.strategy !== before.fingerprint.strategy) {
+        throw new Error("The PCB changed during DSN export; no routing job was started.");
+      }
       writeFileSync(w(dir, `${tag}_raw.dsn`), text);
       if (before.folder) writeFileSync(join(before.folder, "input_raw.dsn"), text);
       await py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
+      const preparedDsn = readFileSync(w(dir, `${tag}.dsn`));
+      const expectedInputSha256 = createHash("sha256").update(preparedDsn).digest("hex");
       const sesPath = w(dir, `${tag}.ses`);
       rmSync(sesPath, { force: true });
+      rmSync(sesPath + ".violations.json", { force: true });
       const warn = legacyWarnings();
       if (seeds > 1 && name !== "freerouting") warn.push(`seeds apply to freerouting only; ${name} routed once`);
       const t0 = Date.now();
       const runs = await routeRuns(name, router, w(dir, `${tag}.dsn`), sesPath.replace(/\.ses$/, ""),
-        { seeds, passes, timeoutSec, optimize, params, ...execution });
+        { seeds, passes, timeoutSec, optimize, params, ...execution, expectedInputSha256 });
       let scoring = null;
       if (runs.length > 1 || score) {
         scoring = await scoreRuns(dir, w(dir, `${tag}.dsn`), runs);
         if (scoring.error) warn.push(`free-router score unavailable (${scoring.error}); runs ranked by unrouted / violations / vias`);
       }
       const best = pickBest(runs);
+      const evidenceFile = sesPath + ".violations.json";
       if (runs.length > 1 && best.ok) {
         writeFileSync(sesPath, best.sesTxt);
         writeFileSync(w(dir, `${tag}.log`), best.log);
+        if (existsSync(best.evidenceFile)) writeFileSync(evidenceFile, readFileSync(best.evidenceFile));
       }
       const res = { tag, engine: `${best.engine} ${best.version}`, execution, routed: best.ok, timedOut: best.timedOut,
         seconds: (Date.now() - t0) / 1000, incomplete: best.incomplete, vias: best.vias, clearanceViolations: best.violations,
+        clearanceViolationsTotal: best.totalViolations, preExistingViolations: best.preExistingViolations,
+        preExistingReported: best.preExistingReported, evidence: { ...best.evidence, evidenceFile }, evidenceFile,
+        importGate: { pass: canImportRoute(best), ...(best.evidence?.error ? { reason: best.evidence.error } : {}) },
+        dsn: w(dir, `${tag}.dsn`),
         ...(typeof best.score === "number" ? { score: best.score, scoreRoute: best.scoreRoute, gate: best.gate } : {}),
         ses: sesPath, routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params,
           max_threads: 1, "optimizer.max_threads": optimizerThreads } : undefined,
@@ -366,18 +389,29 @@ export function makeFlow({ evalFn, cdpSend }) {
       if (warn.length) res.warnings = warn;
       if (created) res.floorplanCreated = created;
       if (before.backup) res.backup = before.backup;
+      res.job = saveRouteJob({ folder: before.folder, before, dsnBytes: preparedDsn, router: best });
       if (doImport && !canImportRoute(best)) {
-        res.importBlocked = "The routing gate did not pass (zero unrouted and no new clearance violations required); the PCB was not modified.";
+        res.importBlocked = best.evidence?.error || "The routing gate did not pass (zero unrouted and no added physical violations required); the PCB was not modified.";
       } else if (doImport) {
         // Validate project, active PCB and its full content again in the same page call that removes copper.
         try {
-          res.imported = await importRoutedSession(run, { ses: best.sesTxt, clear: !keepExisting,
-            expected: { ...before.identity, fingerprint: before.fingerprint } });
+          res.imported = (await flow.importRouting({ jobPath: res.job.file, jobSha256: res.job.sha256, keepExisting })).imported;
         } catch (e) {
           throw new Error(`${e.message} PCB source backup: ${before.backup.file}; routed SES: ${sesPath}. Do not replay until the editor state is reconciled.`);
         }
       }
       return res;
+    },
+
+    async importRouting({ jobPath, jobSha256, keepExisting = false }) {
+      const job = loadRouteJob(jobPath, jobSha256);
+      try {
+        const imported = await importRoutedSession(run, { ...job.artifacts, router: job.router, clear: !keepExisting,
+          expected: { ...job.target, fingerprint: job.fingerprint } });
+        return { job: { file: jobPath, sha256: jobSha256 }, backup: job.backup, imported };
+      } catch (e) {
+        throw new Error(`${e.message} PCB source backup: ${job.backup.file}. Reconcile before retrying this job.`);
+      }
     },
 
     // Route every placement candidate, rank by (unrouted, vias, track length), re-apply + re-route the winner.
@@ -404,14 +438,17 @@ export function makeFlow({ evalFn, cdpSend }) {
       const key = (r) => [r.incomplete ?? 1e9, scored ? (r.score ?? 1e9) : 0, r.vias ?? 1e9, r.placeCost.hpwl];
       rows.sort((a, b) => { const x = key(a), y = key(b); for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return x[k] - y[k]; return 0; });
       const best = rows[0];
-      if (!best || !canImportRoute({ ok: best.routed, incomplete: best.incomplete, violations: best.clearanceViolations, gate: best.gate })) {
+      const bestRouter = best && { ok: best.routed, incomplete: best.incomplete, violations: best.clearanceViolations,
+        totalViolations: best.clearanceViolationsTotal, preExistingViolations: best.preExistingViolations,
+        preExistingReported: best.preExistingReported, evidence: best.evidence, gate: best.gate };
+      if (!best || !canImportRoute(bestRouter)) {
         return { ranking: rows, importBlocked: "No candidate passed the routing gate; no SES was imported." };
       }
       await flow.applyPlacement(dir, best.seed);
       const before = await snapshotDocument(dir, "explore-winner", true, spec(dir).target);
       // Import the exact winning SES, with the same identity/content protection as autoroute.
       const final = { ...best, backup: before.backup,
-        imported: await importRoutedSession(run, { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8"),
+        imported: await importRoutedSession(run, { dsnPath: best.dsn, sesPath: best.ses, evidenceFile: best.evidenceFile, router: bestRouter,
           expected: { ...before.identity, fingerprint: before.fingerprint } }) };
       writeFileSync(w(dir, "explore.json"), JSON.stringify({ rows, best: best.seed, final }, null, 1));
       return { ranking: rows.map(({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score }) => ({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score })), best: best.seed, final };
@@ -445,19 +482,25 @@ export function makeFlow({ evalFn, cdpSend }) {
       const sesPath = ses || dsn.replace(/\.dsn$/i, "") + ".ses";
       const base = sesPath.replace(/\.ses$/i, "");
       rmSync(sesPath, { force: true });
+      rmSync(sesPath + ".violations.json", { force: true });
       const params = routerParams || {};
       const t0 = Date.now();
-      const runs = await routeRuns(name, router, dsn, base, { seeds, passes, timeoutSec, optimize, params, ...execution });
+      const expectedInputSha256 = createHash("sha256").update(readFileSync(dsn)).digest("hex");
+      const runs = await routeRuns(name, router, dsn, base, { seeds, passes, timeoutSec, optimize, params, ...execution, expectedInputSha256 });
       const best = pickBest(runs); // no board.json here: ranked by unrouted / violations / vias
+      const evidenceFile = sesPath + ".violations.json";
       if (runs.length > 1 && best.ok) {
         writeFileSync(sesPath, best.sesTxt);
         writeFileSync(base + ".log", best.log);
+        if (existsSync(best.evidenceFile)) writeFileSync(evidenceFile, readFileSync(best.evidenceFile));
       }
       const warn = legacyWarnings();
       if (seeds > 1 && name !== "freerouting") warn.push(`seeds apply to freerouting only; ${name} routed once`);
       return { engine: `${best.engine} ${best.version}`, execution, routed: best.ok, timedOut: best.timedOut, seconds: (Date.now() - t0) / 1000,
         incomplete: best.incomplete, vias: best.vias, clearanceViolations: best.violations, preExistingViolations: best.preExistingViolations,
-        ses: best.ok ? sesPath : null, log: base + ".log",
+        clearanceViolationsTotal: best.totalViolations, preExistingReported: best.preExistingReported,
+        evidence: { ...best.evidence, evidenceFile }, evidenceFile, importGate: { pass: canImportRoute(best) },
+        dsn, ses: best.ok ? sesPath : null, log: base + ".log",
         routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params,
           max_threads: 1, "optimizer.max_threads": optimizerThreads } : undefined,
         ...(router.jar ? { localJar: { path: router.jar, java: router.path } } : {}),

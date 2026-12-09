@@ -1,9 +1,31 @@
-// A verified SES may contain different widths on the same net, e.g. a short legal pad escape.
-// Keep the router's exact geometry; normalizing widths per net here can create clearance violations.
+import { inspectRouteEvidence } from "./route-evidence.mjs";
+import { canImportRoute } from "./router-runtime.mjs";
+
+// Re-read both files immediately before dispatch. A stale or replaced SES/report must never reach the editor.
 export async function importRoutedSession(run, args) {
-  const imported = await run("import_ses.js", args);
+  const { dsnPath, sesPath, evidenceFile, router, ses: unusedSes, ...pageArgs } = args;
+  if (!dsnPath || !sesPath || !router) throw new Error("The exact DSN, SES and router result are required before routing import.");
+  const captured = router.evidence;
+  if (!canImportRoute(router) || !/^[a-f0-9]{64}$/.test(captured?.inputDsnSha256 || "") ||
+      !/^[a-f0-9]{64}$/.test(captured?.outputSesSha256 || "")) {
+    throw new Error("The original routing result must pass its bound evidence gate before import.");
+  }
+  const checked = inspectRouteEvidence({ dsnPath, sesPath, evidenceFile, totalViolations: router.totalViolations,
+    preExistingViolations: router.preExistingViolations ?? 0, preExistingReported: router.preExistingReported === true });
+  if (checked.summary.inputDsnSha256 !== captured.inputDsnSha256 || checked.summary.outputSesSha256 !== captured.outputSesSha256) {
+    throw new Error("Routing artifacts changed after the verified router result; no PCB operation was issued.");
+  }
+  if (checked.summary.evidenceSha256 !== captured.evidenceSha256) {
+    throw new Error("Clearance evidence changed after the verified router result; no PCB operation was issued.");
+  }
+  if (!canImportRoute({ ...router, violations: checked.summary.newCount, evidence: checked.summary })) {
+    throw new Error(checked.summary.error || "Routing import requires zero unrouted connections, no added physical violations and a passing score gate.");
+  }
+  const imported = await run("import_ses.js", { ...pageArgs, ses: checked.sesText,
+    routingProof: { ...checked.proof, incomplete: router.incomplete } });
   await run("snapshot_document.js", { expected: {
     projectUuid: args.expected.projectUuid, documentUuid: args.expected.documentUuid,
   } });
-  return { ...imported, widthPolicy: "ses" };
+  // A validated route may contain short 5mil escapes and a wider trunk on the same net. Preserve that geometry.
+  return { ...imported, widthPolicy: "ses", evidence: checked.summary, evidenceFile: checked.evidenceFile };
 }

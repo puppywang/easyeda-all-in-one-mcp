@@ -36,6 +36,16 @@ export async function mapRoutingJobs(items, jobs, fn) {
 }
 
 export function canImportRoute(run) {
-  return !!run && run.ok === true && run.incomplete === 0 && Number.isFinite(run.violations) && run.violations <= 0
-    && (run.gate === undefined || run.gate === true || run.gate?.pass === true);
+  if (!run || run.ok !== true || run.incomplete !== 0 || run.violations !== 0 ||
+      !(run.gate === undefined || run.gate === true || run.gate?.pass === true)) return false;
+  if (run.evidence) return run.evidence.pass === true && run.evidence.newCount === 0 &&
+    Number.isSafeInteger(run.evidence.baselineCount) && run.evidence.baselineCount >= 0 &&
+    Number.isSafeInteger(run.evidence.outputCount) && run.evidence.outputCount >= 0 &&
+    run.evidence.outputCount === run.totalViolations &&
+    ((run.evidence.hashVerified === true && run.evidence.schema === "freerouting-clearance-diff/v1") ||
+      (run.evidence.schema === null && run.evidence.hashVerified === false && run.evidence.policy === "legacy-zero-total" &&
+        run.evidence.baselineCount === 0 && run.evidence.outputCount === 0 &&
+        (run.preExistingViolations ?? 0) === 0));
+  // Compatibility for callers supplying old zero-only results; nonzero baselines need a verified set difference.
+  return (run.preExistingViolations ?? 0) === 0 && (run.totalViolations ?? run.violations) === 0;
 }

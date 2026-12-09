@@ -8,12 +8,16 @@ import { join } from "node:path";
 import { makeFlow } from "../pcb-flow/flow.mjs";
 import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY } from "../pcb-flow/source-fingerprint.mjs";
 import { ROUTING_CLEAR_PRELUDE, parsePcbSourceRecords, pcbRoutingCategory, verifyPcbRoutingClear } from "../pcb-flow/routing-clear.mjs";
+import { ROUTE_IMPORT_PROOF_PRELUDE } from "../pcb-flow/route-evidence.mjs";
 
 const identity = { projectUuid: "project-a", documentUuid: "pcb-b" };
 const doc = { documentType: 3, parentProjectUuid: identity.projectUuid, uuid: identity.documentUuid };
 const ses = '(session "test" (routes (network_out)))';
 const hash = s => createHash("sha256").update(s).digest("hex");
 const fingerprint = s => ({ strategy: SOURCE_FINGERPRINT_STRATEGY, sha256: hash(normalizePcbSource(s, doc.uuid)) });
+const importProof = text => ({ schema: "pcb-route-import/v1", incomplete: 0,
+  inputDsnSha256: hash("(pcb test)"), outputSesSha256: hash(text),
+  clearance: { schema: null, hashVerified: false, policy: "legacy-zero-total", baselineCount: 0, outputCount: 0, newCount: 0, pass: true } });
 const template = [
   ["DOCHEAD", null, { docType: "PCB", uuid: doc.uuid, client: "initial", version: "1", updateTime: 1, unknown: 7 }],
   ["LINE", "trace", { layerId: 1, startX: 0, startY: 0, endX: 100, endY: 0 }],
@@ -85,8 +89,8 @@ function fixture(options = {}) {
   const evaluate = src => new Function("window", "crypto", "TextEncoder", "File", "return (" + src + ")();")(
     { _EXTAPI_ROOT_: r }, webcrypto, TextEncoder, File);
   const run = (name, args = {}) => new Function("r", "crypto", "TextEncoder", "File",
-    ROUTING_CLEAR_PRELUDE + "return (" + readFileSync(new URL("../pcb-flow/js/" + name, import.meta.url), "utf8") + ");")(
-    r, webcrypto, TextEncoder, File)({ expected, ...args });
+    ROUTING_CLEAR_PRELUDE + ROUTE_IMPORT_PROOF_PRELUDE + "return (" + readFileSync(new URL("../pcb-flow/js/" + name, import.meta.url), "utf8") + ");")(
+    r, webcrypto, TextEncoder, File)({ expected, ...(name === "import_ses.js" ? { routingProof: importProof(args.ses) } : {}), ...args });
   return { r, calls, initial, expected, evaluate, run, source: () => serialize(records) };
 }
 

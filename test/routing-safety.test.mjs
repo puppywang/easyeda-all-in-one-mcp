@@ -10,6 +10,7 @@ import { routingBudget, localJarRuntime, canImportRoute } from "../pcb-flow/rout
 import { importRoutedSession } from "../pcb-flow/import-routing.mjs";
 import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRELUDE } from "../pcb-flow/source-fingerprint.mjs";
 import { ROUTING_CLEAR_PRELUDE } from "../pcb-flow/routing-clear.mjs";
+import { ROUTE_IMPORT_PROOF_PRELUDE, inspectRouteEvidence } from "../pcb-flow/route-evidence.mjs";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
 const snippet = name => readFileSync(new URL("../pcb-flow/js/" + name, import.meta.url), "utf8");
@@ -23,6 +24,9 @@ const source = '{"type":"DOCHEAD"}||{"docType":"PCB","client":"export-a","uuid":
   '{"type":"COMPONENT","id":"u1"}||{"x":100,"y":200,"rotation":90}|\n';
 const fingerprint = text => ({ strategy: SOURCE_FINGERPRINT_STRATEGY,
   sha256: hash(normalizePcbSource(text, identity.documentUuid)) });
+const importProof = sesText => ({ schema: "pcb-route-import/v1", incomplete: 0,
+  inputDsnSha256: hash("(pcb test)"), outputSesSha256: hash(sesText),
+  clearance: { schema: null, hashVerified: false, policy: "legacy-zero-total", baselineCount: 0, outputCount: 0, newCount: 0, pass: true } });
 function importFixture({ current = doc, currentSource = source, switchAfterRead = false, importedLines } = {}) {
   const calls = [];
   let identities = 0;
@@ -52,8 +56,8 @@ function importFixture({ current = doc, currentSource = source, switchAfterRead 
       return true;
     } },
   };
-  const fn = new Function("r", "File", "crypto", "TextEncoder", ROUTING_CLEAR_PRELUDE + "return (" + snippet("import_ses.js") + ");")(r, File, webcrypto, TextEncoder);
-  return { run: args => fn({ ses, expected: { ...identity, fingerprint: fingerprint(source) }, ...args }), calls };
+  const fn = new Function("r", "File", "crypto", "TextEncoder", ROUTING_CLEAR_PRELUDE + ROUTE_IMPORT_PROOF_PRELUDE + "return (" + snippet("import_ses.js") + ");")(r, File, webcrypto, TextEncoder);
+  return { run: args => fn({ ses, routingProof: importProof(args?.ses ?? ses), expected: { ...identity, fingerprint: fingerprint(source) }, ...args }), calls };
 }
 
 test("default routing uses one job and one optimizer thread, discarding stale sessions", async () => {
@@ -63,8 +67,10 @@ test("default routing uses one job and one optimizer thread, discarding stale se
   try {
     const base = join(dir, "route");
     writeFileSync(base + "_s0.ses", "stale");
+    writeFileSync(base + "_s0.ses.violations.json", "stale evidence");
     const runs = await routeRuns("freerouting", "unused", "input.dsn", base, { seeds: 3 }, async (name, exe, dsn, sesPath, opts) => {
       assert.equal(existsSync(sesPath), false);
+      assert.equal(existsSync(sesPath + ".violations.json"), false);
       peak = Math.max(peak, ++active);
       threads.push(opts.optimizerThreads);
       await new Promise(resolve => setTimeout(resolve, 5));
@@ -95,7 +101,7 @@ test("local JAR runtime preserves native defaults and uses a command argument ar
 test("an incomplete, unknown or failing route never qualifies for destructive import", () => {
   const good = { ok: true, incomplete: 0, violations: 0 };
   assert.equal(canImportRoute(good), true);
-  for (const change of [{ ok: false }, { incomplete: 1 }, { incomplete: null }, { violations: 1 }, { violations: null }, { gate: false }]) {
+  for (const change of [{ ok: false }, { incomplete: 1 }, { incomplete: null }, { violations: 1 }, { violations: -1 }, { violations: null }, { gate: false }, { preExistingViolations: 4, totalViolations: 4 }]) {
     assert.equal(canImportRoute({ ...good, ...change }), false);
   }
 });
@@ -220,20 +226,26 @@ test("SES import keeps a 5mil pad escape alongside a 9.5mil trunk on the same ne
     { primitiveId: "escape", net: "P", layer: 1, lineWidth: 5 },
     { primitiveId: "trunk", net: "P", layer: 1, lineWidth: 9.5 },
   ] });
-  const helpers = [];
-  const result = await importRoutedSession(async (name, args) => {
-    helpers.push(name);
-    if (name === "import_ses.js") return f.run(args);
-    if (name === "snapshot_document.js") {
-      assert.deepEqual(args.expected, identity);
-      return { identity };
-    }
-    assert.fail("Import must not normalize widths: " + name);
-  }, { ses: mixed, expected: { ...identity, fingerprint: fingerprint(source) } });
-  assert.deepEqual(helpers, ["import_ses.js", "snapshot_document.js"]);
-  assert.equal(f.calls.find(call => call[0] === "import")[1], mixed);
-  assert.deepEqual(result.widths, { "5": 1, "9.5": 1 });
-  assert.equal(result.widthPolicy, "ses");
+  const helpers = [], dir = mkdtempSync(join(tmpdir(), "eda-width-proof-"));
+  try {
+    const dsnPath = join(dir, "input.dsn"), sesPath = join(dir, "output.ses");
+    writeFileSync(dsnPath, "(pcb test)"); writeFileSync(sesPath, mixed);
+    const evidence = inspectRouteEvidence({ dsnPath, sesPath, totalViolations: 0, preExistingViolations: 0 }).summary;
+    const result = await importRoutedSession(async (name, args) => {
+      helpers.push(name);
+      if (name === "import_ses.js") return f.run(args);
+      if (name === "snapshot_document.js") {
+        assert.deepEqual(args.expected, identity);
+        return { identity };
+      }
+      assert.fail("Import must not normalize widths: " + name);
+    }, { dsnPath, sesPath, router: { ok: true, incomplete: 0, violations: 0, totalViolations: 0, preExistingViolations: 0, evidence },
+      expected: { ...identity, fingerprint: fingerprint(source) } });
+    assert.deepEqual(helpers, ["import_ses.js", "snapshot_document.js"]);
+    assert.equal(f.calls.find(call => call[0] === "import")[1], mixed);
+    assert.deepEqual(result.widths, { "5": 1, "9.5": 1 });
+    assert.equal(result.widthPolicy, "ses");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a flow mutation with an ambiguous timeout is issued only once", async () => {

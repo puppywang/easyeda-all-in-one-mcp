@@ -2,6 +2,7 @@ async (a) => {
   if (typeof a.ses !== "string" || !/^\s*\(session\b/i.test(a.ses) || !/\(routes\b/.test(a.ses)) {
     throw new Error("Invalid SES; no PCB copper was removed.");
   }
+  await verifySesImportProof(a.ses, a.routingProof);
   const guarded = await guardPcbSource(r, a.expected);
   // Replace free routing copper; keep pour definitions, Regions, footprints and the outline.
   const removed = a.clear === false ? null : await clearPcbRouting(r, {
