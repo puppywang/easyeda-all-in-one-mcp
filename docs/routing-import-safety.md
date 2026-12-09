@@ -8,7 +8,7 @@
 - 非共享 CDP、文档自动恢复和 pcb-flow helper 会在部分错误后重复执行。超时或异常发生前，页面可能已经写入了一部分数据。
 - 多种子默认同时启动，优化器根据 CPU 数量自动开线程，不适合限制本地负载的任务。
 - 路由进程正常退出就导入，未布通、未知违规统计或者评分失败没有阻止清除旧铜。
-- 导入后恢复线宽遍历全部线对象，板框/丝印也可能被修改；只读 net_rules 会遗漏 diff_pairs 的阻抗线宽。
+- 导入后按网络统一改宽，会破坏 SES 已验证的局部细线扇出；旧实现还可能修改板框/丝印。
 - DSN 平面和铺铜默认把板框当成以 (0,0) 为中心，无法处理带绝对坐标的既有工程。
 
 ## 现在的行为
@@ -17,7 +17,11 @@
 
 共享标签页仍用 EASYEDA_PROFILE_ID / EASYEDA_SHARED_TAB_ID 明确绑定。多个 EDA 标签页且未选择目标时，工具拒绝连接。
 
-工程内部的 PCB 选择优先使用当前 PCB，其次是通过 open_document 明确打开且仍属于当前工程的 PCB。工程只有一块 PCB 时可以使用它；多块板且目标不明确时，要求先打开目标，不会取第一块。
+一般 PCB 查询优先使用当前 PCB，其次是通过 open_document 明确打开且仍属于当前工程的 PCB。工程只有一块 PCB 时可以使用它；多块板且目标不明确时，要求先打开目标，不会取第一块。
+
+sch_update_to_pcb 支持显式 projectUuid / pcbUuid，按工程树确认目标与活动原理图属于同一 board；未传 pcbUuid 时只从活动原理图或 PCB 的所属 board 解析，不使用 remembered/first PCB。活动文档属于另一个 board 或项目时，在保存之前拒绝。
+
+工具在保存源原理图、importChanges、确认“应用修改 / Apply Changes”、最终 PCB 保存前核对 UUID。确认步骤还要求导入已经实际发起；身份检查失败不会被轮询吞掉。仅当活动文档已经是目标 PCB 时，工具直接使用该 board 已保存的原理图，并返回 schematicSaved=false，不会转去保存其他原理图。
 
 工作目录的 floorplan.json 可以再固定目标：
 
@@ -44,13 +48,11 @@ doImport=true 时，work/backups 下生成独立目录，包含：
 
 导入 helper 在页面内重新检查项目、活动 PCB 和完整文档源 SHA256。布线期间若有人改动板子或切到其他 PCB，导入停止，不先清除铜。删除和写回的各步骤也检查文档身份。
 
-清除范围是铜层走线、圆弧及过孔；铺铜、板框和丝印保留。后续线宽恢复只处理铜层，采用与 DSN 一致的优先级：
+清除范围是铜层走线、圆弧及过孔；铺铜、板框和丝印保留。autoroute 和 explore 原样导入已验证的 SES，不再在导入后调用 set_widths。返回 imported.widthPolicy="ses" 以及编辑器读回的 widths 直方图。合法的局部 5mil 扇出和同一网络的 9.5mil 主干因而不会再被 MCP 统一改宽。
 
-1. 显式 net_rules；
-2. diff_pairs.width_mil；
-3. 默认 net_rules.default。
+显式改宽应作为另一次明确操作完成，并重新做间距/电气验证；set_widths.js helper 保留供显式使用，其铜层筛选和 net_rules > diff_pairs.width_mil > default 优先级不变，但不再属于自动导入流程。原生编辑器的 SES 导入也必须在实际板上读回核对；单元测试只能保证 MCP 未改写 SES 或追加统一改宽。
 
-导入或恢复线宽发生错误时，错误包含备份和 SES 路径。不会自动重放，也不会声称已经自动回滚。底层编辑器 API 并不是事务接口，应先核对现场状态，再决定恢复或重新执行。
+导入发生错误时，错误包含备份和 SES 路径。不会自动重放，也不会声称已经自动回滚。底层编辑器 API 并不是事务接口，应先核对现场状态，再决定恢复或重新执行。
 
 ### 异常后的重试边界
 
@@ -58,6 +60,7 @@ doImport=true 时，work/backups 下生成独立目录，包含：
 - 可能已经执行的 Runtime.evaluate 超时、页面异常、断线不重放。
 - 文档自动恢复只接受明确标为 pre-dispatch 的错误；函数抛出异常不再被当成“没有写入”。
 - pcb-flow 的 helper 不再因任意 CDP 异常重复执行。
+- 超过 10 分钟仍 pending 的 schematic import 不会因过期重新发起；仍只加入原任务。完成或失败后的新调用可能代表新导入，结果不确定时应先核对编辑器状态。
 
 ### 执行预算和本地 fork
 
@@ -80,12 +83,12 @@ seeds 表示试布顺序数量；默认 jobs=1 逐个执行，optimizerThreads=1
 
 ## 验证
 
-单线程运行以下针对性测试，21 项通过：
+本轮单线程运行以下针对性测试，32 项通过：
 
 ```sh
-node --test --test-concurrency=1 test/routing-safety.test.mjs test/coordinate-offset.test.mjs test/mcp-no-replay.test.mjs test/shared-editor.test.mjs
+node --test --test-concurrency=1 test/schematic-update.test.mjs test/routing-safety.test.mjs test/page-jobs.test.mjs test/mcp-no-replay.test.mjs
 ```
 
-覆盖实际 stdio MCP 握手/工具结构、共享和原生 CDP 的不确定错误、租约恢复、路由预算、JAR 参数数组、坏 SES/目标变化/文档变化的导入拦截、铜层筛选、差分线宽、原点转换及显式铺铜边界。
+覆盖实际 stdio MCP 握手/工具结构、原生 CDP 的不确定错误、路由预算、JAR 参数数组、坏 SES/目标变化/文档变化的导入拦截、铜层筛选、混合 SES 线宽、三板工程精确目标、跨板切换后的弹窗/保存拦截和旧 pending 导入不重发。上一轮 coordinate-offset / shared-editor 测试另外覆盖了原点转换、显式铺铜边界与租约恢复。
 
 这些是接口与几何流程验证。最终 PCB 仍需要导入后重建铺铜、执行编辑器 DRC 并核对高速网络的耦合、长度、过孔与参考平面；工具测试不代表实际 USB 链路已经完成电气验证。

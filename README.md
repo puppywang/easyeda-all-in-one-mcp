@@ -59,7 +59,8 @@
   - Freerouting 参数：默认 `scoring.default_undesired_direction_trace_cost=1.25`（Freerouting 自带的默认值为 2.5）。
     - 在 free-router 评测集（RC4 / H723，4 层带平面）上，换了多种布线顺序都比 2.5 少 16–18% 信号过孔、线长短 3–5%。
     - 默认关掉 `automatic_neckdown`。开着时 Freerouting 会把小引脚附近的线收窄到 3 mil，低于嘉立创的最小线宽；导入后线宽又被改回网络规则，会撞上相邻焊盘，DRC 报间距错误。关掉后评测分数没有可测的变化。
-    - 导入后的线宽恢复只处理铜层走线，优先级与 DSN 一致：显式 `net_rules` > `diff_pairs.width_mil` > 默认线宽。不会把差分阻抗线宽改回默认值，也不会改板框、丝印线宽。
+    - SES 导入保留每段原始线宽，不再按网络统一改宽；同一网络的合法短扇出与主干可以保持不同宽度，返回 `imported.widthPolicy="ses"`。实际编辑器导入后仍需读回几何并做 DRC。
+    - `sch_update_to_pcb` 支持显式 `projectUuid` / `pcbUuid`，核对当前原理图与目标 PCB 同属一个 board，并在导入、确认和保存前检查身份。真实库存器件替换及工程 UUID 重映射验证见 [component-replacement.md](docs/component-replacement.md)。
     - 可用 `floorplan.json` 的 `"router_params"` 或调用参数 `routerParams` 覆盖或追加，例如 `{"autorouter.priority_net_classes": "USB_DP,USB_DM"}` 让关键网络先布、不被拆线（`dsn_prep.py` 给每个网络单独建了同名网络类）。
     - 可用的设置见 Freerouting 的 [settings.md](https://github.com/freerouting/freerouting/blob/v2.6.0/docs/settings.md)。
 - **可选（使用 `pcb_flow_analyze` 布局反馈、`pcb_flow_optimize` / `pcb_flow_verify_moves` 布局优化与验证，以及 `seeds` 多次试布打分时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。

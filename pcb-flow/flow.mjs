@@ -19,6 +19,7 @@ import { ensureRouter, routerName, routerStatus, routerUserData, ROUTERS, DEFAUL
 import { runPython } from "./run-python.mjs";
 import { routingBudget, localJarRuntime, mapRoutingJobs, canImportRoute } from "./router-runtime.mjs";
 import { dsnTranslationFromOutline, isNonCentred, requireDsnTranslation } from "./board-coordinates.mjs";
+import { importRoutedSession } from "./import-routing.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -39,8 +40,8 @@ function legacyWarnings() {
 // Freerouting settings applied unless the floorplan ("router_params") or the call ("routerParams") overrides them.
 // Chosen on the free-router benchmark (RC4 / H723, 4-layer with planes, 2026-12-08): a cheaper wrong-way direction
 // gave 16-18 % fewer signal vias and 3-5 % less wire than the default 2.5, over several routing orders.
-// automatic_neckdown off: it narrowed traces near small pins to 3 mil (below the fab minimum), and set_widths then
-// widened them back to the net rule, which broke pad clearance in DRC. Off cost nothing measurable on the benchmark.
+// automatic_neckdown off: it can narrow traces below the fab minimum. Explicit bounded breakout settings in a
+// local fork must be validated separately; their per-segment widths are preserved on SES import.
 // fanout / max_threads: Freerouting would otherwise take them from the user's freerouting.json (fanout is on by default)
 export const FREEROUTING_DEFAULTS = { "scoring.default_undesired_direction_trace_cost": 1.25, automatic_neckdown: false,
   "fanout.enabled": false, max_threads: 1 };
@@ -340,10 +341,8 @@ export function makeFlow({ evalFn, cdpSend }) {
       } else if (doImport) {
         // Validate project, active PCB and its full content again in the same page call that removes copper.
         try {
-          res.imported = await run("import_ses.js", { ses: best.sesTxt, clear: !keepExisting,
+          res.imported = await importRoutedSession(run, { ses: best.sesTxt, clear: !keepExisting,
             expected: { ...before.identity, sha256: before.sha256 } });
-          await run("snapshot_document.js", { expected: before.identity });
-          res.widths = await run("set_widths.js", { rules: s.net_rules, diffPairs: s.diff_pairs, expected: before.identity });
         } catch (e) {
           throw new Error(`${e.message} PCB source backup: ${before.backup.file}; routed SES: ${sesPath}. Do not replay until the editor state is reconciled.`);
         }
@@ -382,9 +381,8 @@ export function makeFlow({ evalFn, cdpSend }) {
       const before = await snapshotDocument(dir, "explore-winner", true, spec(dir).target);
       // Import the exact winning SES, with the same identity/content protection as autoroute.
       const final = { ...best, backup: before.backup,
-        imported: await run("import_ses.js", { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8"),
-          expected: { ...before.identity, sha256: before.sha256 } }),
-        widths: await run("set_widths.js", { rules: spec(dir).net_rules, diffPairs: spec(dir).diff_pairs, expected: before.identity }) };
+        imported: await importRoutedSession(run, { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8"),
+          expected: { ...before.identity, sha256: before.sha256 } }) };
       writeFileSync(w(dir, "explore.json"), JSON.stringify({ rows, best: best.seed, final }, null, 1));
       return { ranking: rows.map(({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score }) => ({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score })), best: best.seed, final };
     },

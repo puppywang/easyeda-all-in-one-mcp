@@ -29,6 +29,9 @@ test("stdio tools expose the DRC gate and CPU budget; an ambiguous page error is
     const route = list.tools.find(t => t.name === "pcb_flow_autoroute");
     assert.ok(route.inputSchema.properties.jobs);
     assert.ok(route.inputSchema.properties.optimizerThreads);
+    const update = list.tools.find(t => t.name === "sch_update_to_pcb");
+    assert.ok(update.inputSchema.properties.projectUuid);
+    assert.ok(update.inputSchema.properties.pcbUuid);
     const result = await client.callTool({ name: "eda_call", arguments: { namespace: "pcb_PrimitiveLine", method: "create", args: [] } });
     assert.match(result.content[0].text, /exception after writing/);
     const log = JSON.parse(readFileSync(state, "utf8")).log;

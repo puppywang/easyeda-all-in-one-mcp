@@ -13,6 +13,7 @@ import { z } from "zod";
 import { makeFlow } from "../pcb-flow/flow.mjs";
 import { sharedEditor } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
+import { makeSchematicUpdater } from "./schematic-update.mjs";
 const sharedTab = process.env.EASYEDA_CHROME_TABS_MCP ? sharedEditor(process.env.EASYEDA_CHROME_TABS_MCP) : null;
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -1292,76 +1293,25 @@ server.registerTool("sch_run_drc", {
   return text({ passed: raw === true, strict: s, raw });
 });
 
-server.registerTool("sch_update_to_pcb", {
-  title: "Update schematic changes to PCB (headless with UI confirmation handling)",
-  description: "Saves the active schematic, opens the project's PCB, calls pcb_Document.importChanges(), auto-clicks the " +
-    "'应用修改 / Apply Changes' modal confirmation if shown, waits for pads to load, saves the PCB, and returns pad/net summary. " +
-    "Opening the PCB and the import each wait up to openTimeoutMs; past that the call fails with 'still running' while the " +
-    "editor keeps working (the first open of a new project's PCB can take tens of seconds). Calling the tool again then " +
-    "joins the pending open / import instead of starting it twice, so a repeat call never imports twice.",
-  inputSchema: {
-    autoConfirm: z.boolean().optional(),
-    waitMs: z.number().optional().describe("after the import, wait up to this long for the pad count to settle (default 3500 ms); not a timeout"),
-    openTimeoutMs: z.number().optional().describe("how long to wait for the PCB to open, and again for importChanges (default 45000 ms each)"),
-  },
-}, async ({ autoConfirm, waitMs, openTimeoutMs } = {}) => {
-  const doConfirm = autoConfirm !== false;
-  const settleMs = waitMs ?? 3500;
-  const budget = openTimeoutMs ?? 45000;
-  const pcbUuid = await currentPcbUuid();
-  if (!pcbUuid) throw new Error("No PCB document found in current project");
-  const key = `import:${pcbUuid}`;
-  // An earlier call timed out with the import still running: join it. Saving the schematic first would switch the
-  // editor back to the schematic in the middle of that import.
-  if (!(await pageJobPending(key))) await edaCall("sch_Document", "save", []);
-  const opened = await openDocumentWait(pcbUuid, { timeoutMs: budget,
-    context: "sch_update_to_pcb: the schematic is saved, nothing has been imported yet. " });
-  lastPcb = pcbUuid;
-  await sleep(800);
-  // The confirmation modal is clicked from the poll loop, so it works whichever comes first: importChanges
-  // resolving or the modal appearing.
-  const clickApply = doConfirm ? `(r, job) => {
-    if (!job || job.flags.confirmed) return;
-    const b = [...document.querySelectorAll('button')].find(b => b.offsetParent !== null &&
-      /^(应用修改|Apply Changes|确认|确定)$/.test((b.innerText || "").trim()));
-    if (b) { b.click(); job.flags.confirmed = true; }
-  }` : undefined;
-  const imp =await runPageJob(key, "(r) => r.pcb_Document.importChanges()", { timeoutMs: budget, stepSrc: clickApply,
-    what: "pcb_Document.importChanges()", context: "sch_update_to_pcb: the PCB is open. " });
-  let modalConfirmed = !!imp.flags.confirmed;
-  if (doConfirm && !modalConfirmed) { // the modal usually appears just after importChanges resolves
-    const s = await pollPageJob(key, { timeoutMs: 3000, intervalMs: 200, stepSrc: clickApply, until: (x) => !!x.flags?.confirmed });
-    modalConfirmed = !!s.flags?.confirmed;
-  }
-  const padCount = async () => unwrap(await cdpEval(`async () => ({ __ok: true,
-    result: ((await window._EXTAPI_ROOT_.pcb_PrimitivePad.getAll().catch(() => [])) || []).length })`));
-  const t0 = Date.now();
-  let prev = -1;
-  while (Date.now() - t0 < settleMs) { // sleep in Node: page timers are throttled in a background tab
-    await sleep(500);
-    const n = await padCount();
-    if (n > 0 && n === prev) break;
-    prev = n;
-  }
-  const summary = unwrap(await cdpEval(`async () => {
-    const r = window._EXTAPI_ROOT_;
-    const pads = (await r.pcb_PrimitivePad.getAll().catch(() => [])) || [];
-    const comps = (await r.pcb_PrimitiveComponent.getAll().catch(() => [])) || [];
-    const cnt = {}; let un = 0;
-    for (const p of pads) { if (p.net) cnt[p.net] = (cnt[p.net] || 0) + 1; else un++; }
-    const saved = await r.pcb_Document.save().catch(() => false);
-    return { __ok: true, result: { pcbComps: comps.length, totalPads: pads.length, nets: Object.keys(cnt).length,
-      unconnectedPads: un, saved: saved === true } };
-  }`));
-  return text({
-    pcbUuid,
-    importReturned: imp.value,
-    modalConfirmed,
-    ...summary,
-    seconds: { openPcb: opened.seconds, importChanges: imp.seconds },
-    ...(opened.joined || imp.joined ? { joinedPending: { open: opened.joined, import: imp.joined } } : {}),
-  });
+const updateSchematicToPcb = makeSchematicUpdater({
+  evalFn: cdpEval, openDocumentWait, pageJobs: { pollPageJob, pageJobPending, runPageJob }, sleep,
+  onPcbOpened: uuid => { lastPcb = uuid; },
 });
+server.registerTool("sch_update_to_pcb", {
+  title: "Update schematic changes to an exact PCB",
+  description: "Resolve the PCB paired with the active schematic/PCB, or validate explicit projectUuid and pcbUuid. " +
+    "Reject a source from another board. Save the active source schematic when present, open the exact PCB, verify " +
+    "its identity before importChanges, Apply Changes confirmation and save, then return pad/net summary. " +
+    "When the PCB is already active, the board's previously saved schematic is used. Pending calls join the same " +
+    "page job; inspect the editor before repeating a call whose outcome is uncertain.",
+  inputSchema: {
+    projectUuid: z.string().optional().describe("expected project UUID; mismatch stops before any save/import"),
+    pcbUuid: z.string().optional().describe("exact target PCB UUID, recommended in projects with several boards"),
+    autoConfirm: z.boolean().optional(),
+    waitMs: z.number().min(0).optional().describe("after import, wait up to this long for pad count to settle (default 3500 ms)"),
+    openTimeoutMs: z.number().positive().optional().describe("wait budget for opening the PCB and again for importChanges (default 45000 ms each)"),
+  },
+}, async args => text(await updateSchematicToPcb(args)));
 
 server.registerTool("pcb_net_summary", { title: "PCB net summary (connectivity ground-truth)", description: "Opens the project's PCB, then counts pads per net via pcb_PrimitivePad.getAll(). Best way to verify schematic connectivity after 'update to PCB'.", inputSchema: {} },
   async () => {
@@ -1726,7 +1676,7 @@ flowTool("pcb_flow_route_dsn", "Route a Specctra DSN file (no editor)",
 
 flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "Export Specctra DSN, inject floorplan net_rules, barrier keepout and the pours as planes (floorplan dsn_planes: solid | shared | off), " +
-  "run the autorouter headless, import the SES and re-apply net widths. " +
+  "run the autorouter headless and import the SES with its per-segment widths preserved. " +
   "Returns unrouted count, vias, clearance violations; with seeds > 1 (or score=true) also the free-router quality score " +
   "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score. " +
   "Before importing, saves the full live PCB source + input DSN, checks the routing gate, and verifies the same project, PCB and unchanged content. " +

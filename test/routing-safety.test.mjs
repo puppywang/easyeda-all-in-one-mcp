@@ -7,6 +7,7 @@ import { createHash, webcrypto } from "node:crypto";
 import { File } from "node:buffer";
 import { makeFlow, routeRuns } from "../pcb-flow/flow.mjs";
 import { routingBudget, localJarRuntime, canImportRoute } from "../pcb-flow/router-runtime.mjs";
+import { importRoutedSession } from "../pcb-flow/import-routing.mjs";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
 const snippet = name => readFileSync(new URL("../pcb-flow/js/" + name, import.meta.url), "utf8");
@@ -14,7 +15,7 @@ const identity = { projectUuid: "project-a", documentUuid: "pcb-2" };
 const doc = { documentType: 3, parentProjectUuid: identity.projectUuid, uuid: identity.documentUuid };
 const ses = '(session "test" (routes (network_out)))';
 const source = 'PCB source with the original copper';
-function importFixture({ current = doc, currentSource = source, switchAfterRead = false } = {}) {
+function importFixture({ current = doc, currentSource = source, switchAfterRead = false, importedLines } = {}) {
   const calls = [];
   let identities = 0;
   const lineData = [{ primitiveId: "track", layer: 1, lineWidth: 6 }, { primitiveId: "outline", layer: 11, lineWidth: 10 }];
@@ -25,7 +26,11 @@ function importFixture({ current = doc, currentSource = source, switchAfterRead 
     pcb_PrimitiveArc: { getAll: async () => [{ primitiveId: "arc", layer: 2 }, { primitiveId: "silk", layer: 3 }],
       delete: async ids => calls.push(["delete-arcs", ids]), getAllPrimitiveId: async () => ["arc", "silk"] },
     pcb_PrimitiveVia: { getAllPrimitiveId: async () => ["via"], delete: async ids => calls.push(["delete-vias", ids]) },
-    pcb_Document: { importAutoRouteSesFile: async file => { calls.push(["import", await file.text()]); return true; } },
+    pcb_Document: { importAutoRouteSesFile: async file => {
+      calls.push(["import", await file.text()]);
+      if (importedLines) lineData.splice(0, lineData.length, ...importedLines);
+      return true;
+    } },
   };
   const fn = new Function("r", "File", "crypto", "TextEncoder", "return (" + snippet("import_ses.js") + ");")(r, File, webcrypto, TextEncoder);
   return { run: args => fn({ ses, expected: { ...identity, sha256: hash(source) }, ...args }), calls };
@@ -112,7 +117,7 @@ test("successful guarded import clears only copper and preserves board outline a
   assert.deepEqual(result.cleared, { lines: 1, arcs: 1, vias: 1 });
 });
 
-test("width restoration honors differential widths and never changes outline or silk", async () => {
+test("explicit width normalization honors differential widths and never changes outline or silk", async () => {
   const lines = [
     { primitiveId: "p", net: "P", layer: 1, lineWidth: 6 },
     { primitiveId: "n", net: "N", layer: 2, lineWidth: 6 },
@@ -134,6 +139,29 @@ test("width restoration honors differential widths and never changes outline or 
   assert.deepEqual(edits, [["p", 9.5], ["n", 7], ["d", 6]]);
   assert.equal(lines.find(l => l.primitiveId === "o").lineWidth, 10);
   assert.equal(lines.find(l => l.primitiveId === "s").lineWidth, 12);
+});
+
+test("SES import keeps a 5mil pad escape alongside a 9.5mil trunk on the same net", async () => {
+  const mixed = '(session "mixed" (routes (resolution mil 1000) (network_out (net "P" ' +
+    '(wire (path Top 5000 0 0 20000 0)) (wire (path Top 9500 20000 0 100000 0))))))';
+  const f = importFixture({ importedLines: [
+    { primitiveId: "escape", net: "P", layer: 1, lineWidth: 5 },
+    { primitiveId: "trunk", net: "P", layer: 1, lineWidth: 9.5 },
+  ] });
+  const helpers = [];
+  const result = await importRoutedSession(async (name, args) => {
+    helpers.push(name);
+    if (name === "import_ses.js") return f.run(args);
+    if (name === "snapshot_document.js") {
+      assert.deepEqual(args.expected, identity);
+      return { identity };
+    }
+    assert.fail("Import must not normalize widths: " + name);
+  }, { ses: mixed, expected: { ...identity, sha256: hash(source) } });
+  assert.deepEqual(helpers, ["import_ses.js", "snapshot_document.js"]);
+  assert.equal(f.calls.find(call => call[0] === "import")[1], mixed);
+  assert.deepEqual(result.widths, { "5": 1, "9.5": 1 });
+  assert.equal(result.widthPolicy, "ses");
 });
 
 test("a flow mutation with an ambiguous timeout is issued only once", async () => {
