@@ -2,6 +2,8 @@
 
 > **`#嘉立创EDA AI生态热身赛`** · 工具生态赛道（MCP / CLI / SDK / 工作流）
 
+演示视频：[EasyEDA All-in-One MCP · 嘉立创 EDA 自动画 PCB](https://www.bilibili.com/video/BV1PmChz9EDZ)
+
 面向 **嘉立创 EDA 专业版（EasyEDA Pro V3.2 – V4.1+）** 的开源多合一 Model Context Protocol（MCP）服务，将 **个人立创商城现货库存检索 → 器件符号解包极性校验 → 批量原理图绘制与零短路审计 → 无头一键转 PCB → 4 层叠层/板框/网络类/差分对参数化 → 引擎驱动 Layout（`pcb-flow` SA 布局 + Freerouting 自动布线 + 多内电层铺铜 + 过孔 + 丝印避让 + DRC 出图）→ 生产文件导出 → 一键直通嘉立创下单** 打通为可编程闭环。
 
 ---
