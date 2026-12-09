@@ -308,6 +308,46 @@ def apply_net_layers(text, spec):
     return text, done
 
 
+def grow_polygon(coords, delta, steps=16):
+    """Conservative outward offset of a Specctra polygon by delta: the convex hull of every vertex
+    swept by a polygonal circle that circumscribes radius delta. Never smaller than the true
+    offset; for a non-convex outline the hull is larger still. Keeps the input winding."""
+    vals = [float(v) for v in coords.split()]
+    pts = list(dict.fromkeys(zip(vals[0::2], vals[1::2])))
+    if len(pts) < 3 or len(vals) % 2:
+        raise ValueError("NPTH polygon needs at least three distinct vertices")
+    r = delta / math.cos(math.pi / steps)
+    cloud = sorted({(x + r * math.cos(2 * math.pi * k / steps), y + r * math.sin(2 * math.pi * k / steps))
+                    for x, y in pts for k in range(steps)})
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower, upper = [], []
+    for p in cloud:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    for p in reversed(cloud):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]  # counter-clockwise
+    area = sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1]))
+    if area < 0:
+        hull.reverse()
+    # Round away from the hull centre so rounding never shrinks the keepout.
+    cx = sum(p[0] for p in hull) / len(hull)
+    cy = sum(p[1] for p in hull) / len(hull)
+    out = []
+    for x, y in hull:
+        rx = math.ceil(x * 1000) / 1000 if x >= cx else math.floor(x * 1000) / 1000
+        ry = math.ceil(y * 1000) / 1000 if y >= cy else math.floor(y * 1000) / 1000
+        out.append(f"{rx:g} {ry:g}")
+    out.append(out[0])
+    return " ".join(out)
+
+
 def main(src, dst, spec_path, planes=None):
     spec = json.load(open(spec_path, encoding="utf-8"))
     if planes:  # caller override, e.g. "off" for routers that cannot connect to planes
@@ -354,13 +394,21 @@ def main(src, dst, spec_path, planes=None):
         body = m.group(2)
         if ps not in npth_padstacks:
             return m.group(0)
-        if not ("(shape(circle TopLayer " in body and "(shape(circle BottomLayer " in body):
+        circular = "(shape(circle TopLayer " in body and "(shape(circle BottomLayer " in body
+        # Oval slots (e.g. Type-C shell legs) are exported as polygons; they are Slot Regions too.
+        polygonal = "(shape(polygon TopLayer " in body and "(shape(polygon BottomLayer " in body
+        if not (circular or polygonal):
             return m.group(0)
         npth_expanded += 1
         new_body = re.sub(
             r"\(shape\(circle (\S+) ([\d.]+) 0 0\)\)",
             lambda sm: f"(shape(circle {sm.group(1)} {round(float(sm.group(2)) + 13.0, 2)} 0 0))",
             body,
+        )
+        new_body = re.sub(
+            r"\(shape\(polygon (\S+) ([\d.]+) ([-\d.\s]+)\)\)",
+            lambda sm: f"(shape(polygon {sm.group(1)} {sm.group(2)} {grow_polygon(sm.group(3), 6.5)}))",
+            new_body,
         )
         return f"(padstack {ps}{new_body})"
 
