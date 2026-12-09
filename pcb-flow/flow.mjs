@@ -25,6 +25,7 @@ import { ROUTING_CLEAR_PRELUDE } from "./routing-clear.mjs";
 import { inspectRouteEvidence, parseRouterClearanceLog, ROUTE_IMPORT_PROOF_PRELUDE } from "./route-evidence.mjs";
 import { saveRouteJob, loadRouteJob } from "./route-job.mjs";
 import { createStitchFlow, STITCH_PRELUDE } from "./stitch-flow.mjs";
+import { createSchematicSnapshotReader } from "./schematic-snapshot.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -154,7 +155,8 @@ const runSummary = (r) => ({ seed: r.seed, routed: r.ok, incomplete: r.incomplet
 
 // evalFn(src) runs an async-function source in the editor page and returns its value.
 // cdpSend(method, params) sends a raw CDP command (used for the Shift+B pour rebuild hotkey).
-export function makeFlow({ evalFn, cdpSend }) {
+export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
+  const readWholeSchematic = createSchematicSnapshotReader({ evalFn, openDocumentWait });
   async function run(name, args = {}) {
     const prelude = (["stitch_read.js", "stitch_execute.js"].includes(name) ? STITCH_PRELUDE
       : ["import_ses.js", "clear_routing.js", "apply_place.js"].includes(name) ? ROUTING_CLEAR_PRELUDE
@@ -697,22 +699,8 @@ export function makeFlow({ evalFn, cdpSend }) {
     // values and to tell which IC a decoupling cap serves (caps are drawn next to their IC). Read-only and best
     // effort: if the schematic API is not reachable from the PCB page, an existing sch.json is left untouched.
     async readSchematic(dir) {
-      const v = await evalFn(`async () => { const r = window._EXTAPI_ROOT_; try {
-        const all = await r.sch_PrimitiveComponent.getAll();
-        const parts = (Array.isArray(all) ? all : []).filter((c) => c.componentType === 'part');
-        const out = [];
-        for (const c of parts) {
-          const pins = await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId);
-          out.push({ designator: c.designator, name: c.name, x: c.x, y: c.y,
-            pins: (Array.isArray(pins) ? pins : []).map((p) => ({ num: p.pinNumber ?? p.number, x: p.x, y: p.y })) });
-        }
-        return { __ok: true, result: out };
-      } catch (e) { return { __error: e.name + ': ' + e.message }; } }`);
-      if (!v || v.__error) return { ok: false, error: v?.__error || "no result" };
-      const parts = v.result.filter((p) => p.designator);
-      if (!parts.length) return { ok: false, error: "schematic API returned no parts" };
-      writeFileSync(w(dir, "sch.json"), JSON.stringify(parts));
-      return { ok: true, parts: parts.length };
+      const expected = existsSync(join(dir, "floorplan.json")) ? spec(dir).target || {} : {};
+      return readWholeSchematic(w(dir, "sch.json"), expected);
     },
 
     // Routability feedback via free-router (separate Python package): attributed issues, verified
@@ -754,7 +742,10 @@ export function makeFlow({ evalFn, cdpSend }) {
       // moves verified with Freerouting (pcb_flow_optimize / pcb_flow_verify_moves) that did not help are not re-suggested
       if (existsSync(w(dir, "history.json"))) args.push("--history", w(dir, "history.json"));
       const brief = JSON.parse(freeRouter(args, timeoutSec));
-      const res = { ...brief, summary: readFileSync(brief.files.summary, "utf-8"), schSnapshot, schematic: sch || null };
+      const res = { ...brief, summary: readFileSync(brief.files.summary, "utf-8"), schSnapshot, schematic: sch || null,
+        ...(schSnapshot ? { schematicComplete: schSnapshot.complete === true,
+          ...(!schSnapshot.complete ? { warnings: ["Schematic refresh is incomplete: " + (schSnapshot.error || "unknown error") +
+            (schSnapshot.preserved ? " The previous schematic file was preserved." : "")] } : {}) } : {}) };
       const base = compareTo === "previous" ? previous : compareTo;
       if (base && existsSync(join(base, "report.json"))) {
         res.diffAgainst = base;

@@ -1684,7 +1684,7 @@ server.registerTool("inventory_check_bom", {
 // ---------- pcb-flow: engine-driven placement / routing (see pcb-flow/flow.mjs) ----------
 // Coarse steps instead of primitive-by-primitive drawing: the SA placer and the autorouter solve geometry,
 // the editor only receives finished results. Each step works in `workDir` (must hold floorplan.json).
-const flow = makeFlow({ evalFn: (src) => cdpEval(src), cdpSend: async (m, p) => send(await getConn(), m, p) });
+const flow = makeFlow({ evalFn: (src) => cdpEval(src), cdpSend: async (m, p) => send(await getConn(), m, p), openDocumentWait });
 const workDir = z.string().describe("board work directory holding floorplan.json (written with defaults from the board outline if missing); outputs go to <workDir>/work/");
 const flowTool = (name, title, description, inputSchema, fn) =>
   server.registerTool(name, { title, description, inputSchema }, async (a) => {
@@ -1842,7 +1842,9 @@ const flowMove = z.object({ ref: z.string(), x: z.number(), y: z.number(), rot: 
 
 server.registerTool("pcb_flow_analyze", {
   title: "Routability feedback for placement (free-router)",
-  description: "Snapshot the live PCB (board, tracks, DSN, and best-effort the schematic parts -> work/sch.json) and run the " +
+  description: "Snapshot the live PCB (board, tracks, DSN), read every page in its exact schematic group and restore the original document. " +
+    "Atomically replace work/sch.json only after full page/part/source identity checks; partial reads preserve the old file and report schematicComplete=false. " +
+    "Every schematic part retains pageUuid and page-local coordinates. Run the " +
     "free-router analyser (with its global router). Returns a Markdown summary for the placement agent: metrics (crossings, vias, " +
     "unrouted, congestion, global-route estimate, decap/crystal distance, diff-pair skew) and issues with region, nets, blamed " +
     "components + why, and suggested moves (from pose -> to {ref,x,y,rot}) whose gain was verified on a copy (proxy screen, then " +
