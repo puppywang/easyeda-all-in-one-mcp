@@ -2,6 +2,7 @@
 
 - drops any existing (wiring ...) so the router starts clean
 - rewrites per-net class width/clearance from floorplan.json "net_rules"
+- enforces explicit net_rules[net].layers through class circuit use_layer; absent layer rules are unchanged
 - applies floorplan.json "diff_pairs" width_mil / gap_mil (see pair_widths, apply_diff_pairs)
   and declares each pair with its gap / max skew (see declare_pairs; read by our Freerouting fork)
 - adds a copper keepout over the isolation barrier strip
@@ -110,7 +111,7 @@ def pair_widths(spec):
         if w is None:
             continue
         for net in (dp.get("p"), dp.get("n")):
-            if net and net not in rules:
+            if net and "width" not in (rules.get(net) or {}):
                 out[net] = w
     return out
 
@@ -132,7 +133,7 @@ def apply_diff_pairs(t, spec, class_names):
         p, n, gap = dp.get("p"), dp.get("n"), dp.get("gap_mil")
         if gap is None or p not in class_names or n not in class_names:
             continue
-        clr = max(float((rules.get(x) or default).get("clearance", 0)) for x in (p, n))
+        clr = max(float((rules.get(x) or {}).get("clearance", default.get("clearance", 0))) for x in (p, n))
         if abs(float(gap) - clr) < 1e-6:
             continue
         lines.append(f"    (class_class (classes {class_names[p]} {class_names[n]})"
@@ -188,6 +189,125 @@ def declare_pairs(t, spec, class_names):
     return t, done if ok else []
 
 
+
+class _LayerScope:
+    def __init__(self, start):
+        self.start, self.end, self.atoms, self.children = start, None, [], []
+
+    @property
+    def head(self):
+        # Specctra keywords are case-insensitive; names in atoms stay byte-for-byte unchanged.
+        return self.atoms[0].lower() if self.atoms else None
+
+    def children_named(self, name):
+        return [node for node in self.children if node.head == name]
+
+
+def _layer_scope_tree(text):
+    """Only used for explicit layer rules; untouched legacy input takes no new parse path."""
+    roots, stack = [], []
+    token_rx = re.compile(r'"(?:\\.|[^"\\])*"|[()]|[^\s()]+')
+    for match in token_rx.finditer(text):
+        token = match.group()
+        if token == "(":
+            node = _LayerScope(match.start())
+            (stack[-1].children if stack else roots).append(node)
+            stack.append(node)
+        elif token == ")":
+            if not stack:
+                raise ValueError("Unbalanced DSN while applying explicit net layers")
+            stack.pop().end = match.end()
+        else:
+            if not stack:
+                raise ValueError("DSN atom outside a scope")
+            if token.startswith('"'):
+                if len(token) < 2 or not token.endswith('"'):
+                    raise ValueError("Unclosed DSN quoted atom")
+                token = re.sub(r'\\(["\\])', r'\1', token[1:-1])
+            stack[-1].atoms.append(token)
+    if stack or len(roots) != 1 or roots[0].head != "pcb":
+        raise ValueError("Explicit net layers require one complete pcb scope")
+    return roots[0]
+
+
+def apply_net_layers(text, spec):
+    """Honor explicit net_rules[net].layers using each class circuit use_layer.
+
+    Widths, clearances, use_via and other class attributes remain unchanged.
+    Shared classes must declare the same layer set for every member, otherwise
+    reject instead of silently restricting unrelated nets.
+    """
+    rules = spec.get("net_rules") or {}
+    requested = {}
+    for net, rule in rules.items():
+        if not isinstance(rule, dict) or "layers" not in rule:
+            continue
+        if net == "default":
+            raise ValueError("Routing layers must be declared for explicit nets, not default")
+        layers = rule["layers"]
+        if (not isinstance(layers, list) or not layers or
+                any(not isinstance(layer, str) or not layer for layer in layers) or
+                len(set(layers)) != len(layers)):
+            raise ValueError("Explicit net layers must be a nonempty list of unique layer names: " + net)
+        requested[net] = set(layers)
+    if not requested:
+        return text, []
+    root = _layer_scope_tree(text)
+    structures, networks = root.children_named("structure"), root.children_named("network")
+    if len(structures) != 1 or len(networks) != 1:
+        raise ValueError("Explicit net layers need one structure and one network scope")
+    available = []
+    for layer in structures[0].children_named("layer"):
+        types = layer.children_named("type")
+        if (len(layer.atoms) >= 2 and len(types) == 1 and
+                [value.lower() for value in types[0].atoms[1:]] == ["signal"]):
+            available.append(layer.atoms[1])
+    for net, layers in requested.items():
+        if not layers <= set(available):
+            raise ValueError("Unknown or non-signal routing layer for " + net + ": " +
+                             ", ".join(sorted(layers - set(available))))
+    network = networks[0]
+    declared = {node.atoms[1] for node in network.children_named("net") if len(node.atoms) >= 2}
+    if set(requested) - declared:
+        raise ValueError("Layer rule refers to an absent net: " + ", ".join(sorted(set(requested) - declared)))
+    seen, edits, done = {}, [], []
+    quote = lambda value: '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    for node in network.children_named("class"):
+        if len(node.atoms) < 3:
+            continue
+        members = node.atoms[2:]
+        selected = [net for net in members if net in requested]
+        if not selected:
+            continue
+        wanted = requested[selected[0]]
+        if len(selected) != len(members) or any(requested[net] != wanted for net in selected):
+            raise ValueError("A shared DSN class needs identical explicit layers for every member: " + node.atoms[1])
+        for net in selected:
+            seen[net] = seen.get(net, 0) + 1
+        ordered = [layer for layer in available if layer in wanted]
+        directive = "(use_layer " + " ".join(quote(layer) for layer in ordered) + ")"
+        circuits = node.children_named("circuit")
+        if len(circuits) > 1:
+            raise ValueError("Ambiguous multiple circuit scopes in class " + node.atoms[1])
+        if circuits:
+            circuit = circuits[0]
+            existing = circuit.children_named("use_layer")
+            if len(existing) > 1:
+                raise ValueError("Ambiguous multiple use_layer rules in class " + node.atoms[1])
+            if existing:
+                edits.append((existing[0].start, existing[0].end, directive))
+            else:
+                edits.append((circuit.end - 1, circuit.end - 1, " " + directive))
+        else:
+            edits.append((node.end - 1, node.end - 1, " (circuit " + directive + ")"))
+        done.extend(net + "@" + "+".join(ordered) for net in selected)
+    if any(seen.get(net) != 1 for net in requested):
+        raise ValueError("Every constrained net must have exactly one DSN class")
+    for start, end, replacement in sorted(edits, reverse=True):
+        text = text[:start] + replacement + text[end:]
+    return text, done
+
+
 def main(src, dst, spec_path, planes=None):
     spec = json.load(open(spec_path, encoding="utf-8"))
     if planes:  # caller override, e.g. "off" for routers that cannot connect to planes
@@ -202,7 +322,7 @@ def main(src, dst, spec_path, planes=None):
     def class_rule(m):
         net = m.group(1)
         class_names[net] = net
-        r = rules.get(net) or ({**default, "width": pair_w[net]} if net in pair_w else default)
+        r = {**default, **({"width": pair_w[net]} if net in pair_w else {}), **(rules.get(net) or {})}
         # EasyEDA quotes net names with ' but declares no (string_quote '), so Freerouting would
         # look up a net literally named '$1N…' and silently drop the class rule -> use "…".
         return f"(class {net} \"{net}\"{m.group(2)}(rule\n        (width {r['width']})\n        (clearance {r['clearance']})\n      )"
@@ -266,6 +386,9 @@ def main(src, dst, spec_path, planes=None):
         widths = ", ".join(f"{k} {v}" for k, v in pair_w.items())
         print(f"diff pairs: width {widths or 'none'}; P-N gap {', '.join(gaps) or 'none'}; "
               f"declared {', '.join(declared) or 'none'}")
+    t, constrained_layers = apply_net_layers(t, spec)
+    if constrained_layers:
+        print(f"net routing layers: {', '.join(constrained_layers)}")
     open(dst, "w", encoding="utf-8", newline="\n").write(t)
 
 
