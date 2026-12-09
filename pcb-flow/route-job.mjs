@@ -2,6 +2,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
+import { routeExecutionFields } from "./router-runtime.mjs";
 
 export const ROUTE_JOB_SCHEMA = "easyeda-route-job/v1";
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -19,7 +20,7 @@ export function saveRouteJob({ folder, before, dsnBytes, router }) {
     target: before.identity, fingerprint: before.fingerprint, backup: before.backup,
     artifacts: { dsnPath, sesPath, evidenceFile },
     router: { engine: router.engine, version: router.version, seed: router.seed,
-      ok: router.ok, incomplete: router.incomplete, violations: router.violations,
+      ok: router.ok, ...routeExecutionFields(router), incomplete: router.incomplete, violations: router.violations,
       totalViolations: router.totalViolations, preExistingViolations: router.preExistingViolations,
       preExistingReported: router.preExistingReported, gate: router.gate,
       evidence: { ...router.evidence, evidenceFile } } };
