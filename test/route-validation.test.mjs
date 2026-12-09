@@ -10,7 +10,7 @@ import { inspectRouteEvidence } from "../pcb-flow/route-evidence.mjs";
 import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY } from "../pcb-flow/source-fingerprint.mjs";
 import { canImportRoute, routeImportGate } from "../pcb-flow/router-runtime.mjs";
 import { ROUTE_VALIDATION_POLICY_SCHEMA, captureRouteValidation, buildRouteValidationSidecar,
-  inspectRouteValidation, validateUsbLayeredReport, validateUsbCopperReport } from "../pcb-flow/route-validation.mjs";
+  inspectRouteValidation, validateUsbLayeredReport, validateUsbCopperReport, normalizeRouteValidationPolicy } from "../pcb-flow/route-validation.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -254,4 +254,29 @@ test("legacy jobs keep their old behavior and cannot be retrofitted with a valid
   assert.equal(canImportRoute(job.router), true);
   assert.throws(() => inspectRouteValidation({ job, jobSha256: sha("legacy"), validationPath: "anything", validationSha256: sha("sidecar") }),
     /cannot acquire a new validation policy/);
+});
+
+test("an explicit branched-USB2 budget applies only to HSD0 A/B and stays bounded", () => {
+  const { mapping, board } = mappingFixture();
+  const spec = { diff_pairs: mapping.pairs.map(pair => ({ p: pair.positive_net, n: pair.negative_net,
+    max_skew_mm: pair.kind.startsWith("USB2 ") ? (pair.positive_net === "HSD0+" ? 1.27 : 0.254) : 0.127 })) };
+  const config = { schema: ROUTE_VALIDATION_POLICY_SCHEMA, required: true, mappingPath: "mapping.json",
+    boardThicknessMm: 1.6, minTraceWidthMil: 5, widthToleranceMil: 0.01,
+    usb2MaxSkewMm: 0.254, superSpeedMaxSkewMm: 0.127, txChannelMaxSkewMm: 0.127, usb2BranchedMaxSkewMm: 1.27 };
+  const policy = normalizeRouteValidationPolicy(config, spec, mapping, board);
+  const hsd0 = policy.pairs.find(pair => pair.positive_net === "HSD0+");
+  assert.equal(hsd0.budgetMm, 1.27);
+  assert.equal(hsd0.transitionMatch, "count");
+  assert.ok(policy.pairs.filter(pair => pair !== hsd0).every(pair => pair.budgetMm <= 0.254 && !pair.transitionMatch));
+  // the frozen pair rule must carry the same budget
+  const stale = clone(spec); stale.diff_pairs.find(rule => rule.p === "HSD0+").max_skew_mm = 0.254;
+  assert.throws(() => normalizeRouteValidationPolicy(config, stale, mapping, board), /differs from its acceptance budget/);
+  for (const bad of [1.5, 0.1, "1.27"])
+    assert.throws(() => normalizeRouteValidationPolicy({ ...config, usb2BranchedMaxSkewMm: bad }, spec, mapping, board), /usb2BranchedMaxSkewMm/);
+  // 1.0 mm on one orientation passes under the explicit budget, 1.3 mm does not
+  const hashes = Object.fromEntries(["board", "dsn", "sch", "floorplan", "ses", "mapping"].map(name => [name, sha(name)]));
+  const ok = reports(policy, hashes, { "USB0_usb2/A": [10, 11] }).layered;
+  assert.equal(validateUsbLayeredReport(ok, { policy, hashes }).pass, true);
+  const over = reports(policy, hashes, { "USB0_usb2/A": [10, 11.3] }).layered;
+  assert.ok(validateUsbLayeredReport(over, { policy, hashes }).reasons.some(reason => reason.code === "USB_PATH_SKEW"));
 });

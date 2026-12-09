@@ -44,6 +44,15 @@ export function normalizeRouteValidationPolicy(config, spec, mapping, board) {
   const limits = { minTraceWidthMil: 5, widthToleranceMil: 0.01,
     usb2MaxSkewMm: 0.254, superSpeedMaxSkewMm: 0.127, txChannelMaxSkewMm: 0.127 };
   for (const [name, value] of Object.entries(limits)) need(config[name] === value, "unsupported " + name + " limit.");
+  // Optional, explicit budget for the one branched Type-C USB2 pair: its mirrored A/B stubs differ
+  // by a fixed amount, so one trunk correction can only centre both orientations. Bounded to
+  // 50 mil (1.27 mm, about 8 ps: 0.4 % of a 480 Mb/s unit interval).
+  let branched = null;
+  if (config.usb2BranchedMaxSkewMm !== undefined) {
+    branched = config.usb2BranchedMaxSkewMm;
+    need(finite(branched) && branched >= limits.usb2MaxSkewMm && branched <= 1.27,
+      "usb2BranchedMaxSkewMm must lie between the USB2 limit and 1.27 mm.");
+  }
   need(Array.isArray(board?.comps) && board.comps.length > 0, "complete board components are missing.");
   const components = new Map();
   for (const component of board.comps) {
@@ -63,10 +72,11 @@ export function normalizeRouteValidationPolicy(config, spec, mapping, board) {
     const p = item.positive_net, n = item.negative_net;
     need(typeof p === "string" && p && typeof n === "string" && n && p !== n && !nets.has(p) && !nets.has(n), "pair nets are missing or reused.");
     nets.add(p); nets.add(n);
-    const budgetMm = usb2 ? limits.usb2MaxSkewMm : limits.superSpeedMaxSkewMm;
+    const pe = item.positive_endpoints, ne = item.negative_endpoints;
+    const isBranched = Array.isArray(pe) && pe.length === 3;
+    const budgetMm = usb2 ? (isBranched && branched !== null ? branched : limits.usb2MaxSkewMm) : limits.superSpeedMaxSkewMm;
     const rules = spec.diff_pairs.filter(rule => [rule.p, rule.n].includes(p) && [rule.p, rule.n].includes(n));
     need(rules.length === 1 && rules[0].max_skew_mm === budgetMm, "frozen pair rule differs from its acceptance budget: " + item.name);
-    const pe = item.positive_endpoints, ne = item.negative_endpoints;
     need(Array.isArray(pe) && Array.isArray(ne) && pe.length === ne.length && [2, 3].includes(pe.length), "unsupported endpoint topology.");
     if (pe.length === 3) need(item.channel === 0 && usb2 && p === "HSD0+" && n === "HSD0-" &&
       same(pe.slice(1).map(e => String(e.pin)), ["A6", "B6"]) && same(ne.slice(1).map(e => String(e.pin)), ["A7", "B7"]),
@@ -85,7 +95,7 @@ export function normalizeRouteValidationPolicy(config, spec, mapping, board) {
       });
     };
     const pair = { name: item.name, channel: item.channel, kind: item.kind, positive_net: p, negative_net: n,
-      budgetMm, tx, positive_endpoints: endpoints(pe, p), negative_endpoints: endpoints(ne, n) };
+      budgetMm, tx, ...(isBranched && branched !== null ? { transitionMatch: "count" } : {}), positive_endpoints: endpoints(pe, p), negative_endpoints: endpoints(ne, n) };
     pairs.push(pair);
     const kinds = channelKinds.get(item.channel) || { usb2: 0, tx: 0, rx: 0 };
     kinds[usb2 ? "usb2" : tx ? "tx" : "rx"]++; channelKinds.set(item.channel, kinds);
@@ -108,6 +118,7 @@ export function normalizeRouteValidationPolicy(config, spec, mapping, board) {
     txChannels.push({ channel, segments: members.map(pair => pair.name), positiveCapacitor: pCap, negativeCapacitor: nCap });
   }
   return { schema: ROUTE_VALIDATION_POLICY_SCHEMA, required: true, ...limits,
+    ...(branched !== null ? { usb2BranchedMaxSkewMm: branched } : {}),
     boardThicknessMm: config.boardThicknessMm, pairCount: 20, pathComparisonCount: 21, txChannelCount: 5,
     componentCount: board.comps.length, padCount: board.comps.reduce((n, c) => n + c.pins.length, 0), pairs, txChannels };
 }
@@ -239,7 +250,11 @@ export function validateUsbLayeredReport(report, { policy, hashes }) {
       need(comparison.budget_mm === expected.budgetMm, "path budget differs from the frozen policy.");
       const p = pathMetrics(comparison.p, expected.positive_endpoints[0], expected.positive_endpoints[index + 1], expected.positive_net, policy.boardThicknessMm);
       const n = pathMetrics(comparison.n, expected.negative_endpoints[0], expected.negative_endpoints[index + 1], expected.negative_net, policy.boardThicknessMm);
-      const skew = Math.abs(p.length - n.length), typedEqual = types.every(name => p[name] === n[name]);
+      // A branched pair under the explicit policy may cross at a connector's plated pin on one leg
+      // and at a via on the other: both are full-thickness barrels, so the count must match.
+      const skew = Math.abs(p.length - n.length), typedEqual = expected.transitionMatch === "count"
+        ? p.layer_transition_count === n.layer_transition_count
+        : types.every(name => p[name] === n[name]);
       need(close(comparison.geometric_skew_mm, skew) && close(comparison.planar_center_skew_mm, Math.abs(p.planar - n.planar)),
         "reported pair skew differs from its endpoint path lengths.");
       const row = { name: expected.name, branch, geometricSkewMm: skew, budgetMm: expected.budgetMm,
