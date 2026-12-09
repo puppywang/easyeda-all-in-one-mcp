@@ -150,8 +150,7 @@ function send(state, method, params) {
 }
 
 // Evaluate an async-function source string in the page; returns its (returnByValue) result.
-// docKind ('sch'|'pcb'): if the in-page op reports {__error}, re-open that kind's document and retry
-// once — EasyEDA ops act on the ACTIVE doc, which silently switches (e.g. after importChanges -> PCB).
+// docKind recovery is allowed only for an explicit pre-dispatch failure. An exception can follow a partial write.
 async function cdpEval(asyncFnSrc, docKind) {
   const expression = `(${asyncFnSrc})()`;
   const doEval = async () => {
@@ -169,12 +168,11 @@ async function cdpEval(asyncFnSrc, docKind) {
     return r.result?.value;
   };
   const run = async () => {
-    if (sharedTab) return await doEval();
     try { return await doEval(); }
-    catch (e) { conn = null; return await doEval(); } // one reconnect retry (socket dropped / navigated)
+    catch (e) { if (!sharedTab) conn = null; throw e; } // outcome may be unknown: reconnect on the next call, never replay
   };
   let val = await run();
-  if (docKind && val && typeof val === "object" && "__error" in val) {
+  if (docKind && val && typeof val === "object" && val.__notDispatched === true && "__error" in val) {
     if (await reopenForKind(docKind)) { const v2 = await run(); if (v2 && typeof v2 === "object") v2._docRetried = true; val = v2; }
   }
   return val;
@@ -184,11 +182,11 @@ async function cdpEval(asyncFnSrc, docKind) {
 async function edaCallRaw(namespace, method, args = []) {
   const src = `async () => {
     const r = window._EXTAPI_ROOT_;
-    if (!r) return { __error: "no _EXTAPI_ROOT_ (open an EasyEDA editor doc)" };
+    if (!r) return { __error: "no _EXTAPI_ROOT_ (open an EasyEDA editor doc)", __notDispatched: true };
     const ns = r[${JSON.stringify(namespace)}];
-    if (!ns) return { __error: "unknown namespace: " + ${JSON.stringify(namespace)} };
+    if (!ns) return { __error: "unknown namespace: " + ${JSON.stringify(namespace)}, __notDispatched: true };
     const fn = ns[${JSON.stringify(method)}];
-    if (typeof fn !== "function") return { __error: "unknown method: " + ${JSON.stringify(namespace)} + "." + ${JSON.stringify(method)} };
+    if (typeof fn !== "function") return { __error: "unknown method: " + ${JSON.stringify(namespace)} + "." + ${JSON.stringify(method)}, __notDispatched: true };
     try { const result = await fn.apply(ns, ${JSON.stringify(args)}); return { __ok: true, result }; }
     catch (e) { return { __error: (e && e.name ? e.name + ": " : "") + (e && e.message ? e.message : String(e)) }; }
   }`;
@@ -197,9 +195,8 @@ async function edaCallRaw(namespace, method, args = []) {
 
 // ---- Active-document tracking + auto-recovery.
 // EasyEDA ops act on the ACTIVE document, which silently switches (e.g. importChanges activates the
-// PCB), so a following sch_/pcb_ op hits the wrong/stale doc and fails. We remember the last schematic
-// page + PCB opened; on a failed sch_/pcb_ op we re-open the right doc and retry ONCE. The retry only
-// fires on an in-page {__error} (the op threw → nothing was created), so creates can't duplicate.
+// PCB), so a following sch_/pcb_ op can target a stale doc. Recovery uses only an explicitly remembered
+// or unambiguous document, and retries only errors marked before the requested operation was dispatched.
 let lastSchPage = null, lastPcb = null;
 async function resolveProjectDocs() {
   const info = await edaCallRaw("dmt_Project", "getCurrentProjectInfo");
@@ -218,16 +215,19 @@ async function rememberOpenedDoc(uuid) {
 }
 async function reopenForKind(kind) {
   let target = kind === "pcb" ? lastPcb : lastSchPage;
-  if (!target) { try { const d = await resolveProjectDocs(); target = kind === "pcb" ? d.pcbs[0] : d.schPages[0]; } catch {} }
-  if (!target) return false;
+  try {
+    const d = await resolveProjectDocs(), candidates = kind === "pcb" ? d.pcbs : d.schPages;
+    if (!candidates.includes(target)) target = candidates.length === 1 ? candidates[0] : null;
+  } catch { return false; }
+  if (!target) return false; // never silently select the first board or schematic page
   try { await openDocumentWait(target, { timeoutMs: 30000 }); } catch { return false; } // keep the caller's original error
   await sleep(350);
   return true;
 }
-// Run fn(); if it returns an in-page {__error}, re-open the kind's doc and retry once.
+// An in-page exception alone does not establish that no mutation happened.
 async function withDocRetry(kind, fn) {
   let r = await fn();
-  if (r && typeof r === "object" && "__error" in r && (kind === "sch" || kind === "pcb")) {
+  if (r && typeof r === "object" && r.__notDispatched === true && "__error" in r && (kind === "sch" || kind === "pcb")) {
     if (await reopenForKind(kind)) { const r2 = await fn(); if (r2 && typeof r2 === "object") r2._docRetried = true; r = r2; }
   }
   return r;
@@ -242,9 +242,14 @@ async function openDocumentWait(uuid, { timeoutMs = 45000, context = "" } = {}) 
     { timeoutMs, what: `opening document ${uuid}`, context });
 }
 
-// uuid of the current project's (first) PCB, or null.
+// Resolve an active/explicitly opened PCB, or the sole PCB. Multiple boards require an explicit selection.
 async function currentPcbUuid() {
   const { pcbs } = await resolveProjectDocs();
+  const current = await edaCallRaw("dmt_SelectControl", "getCurrentDocumentInfo");
+  const active = current?.__ok ? current.result : null;
+  if (active?.documentType === 3 && pcbs.includes(active.uuid)) return active.uuid;
+  if (lastPcb && pcbs.includes(lastPcb)) return lastPcb;
+  if (pcbs.length > 1) throw new Error("This project has several PCBs. Open the intended PCB with open_document first.");
   return pcbs[0] || null;
 }
 
@@ -1694,9 +1699,10 @@ const routeOpts = {
   timeoutSec: z.number().optional().describe("time budget; the router stops and keeps its best result (default 150)"),
   optimize: z.boolean().optional().describe("run the optimizer within timeoutSec (default true); false = route only, ~1 min on RC4, deterministic"),
   engine,
-  seeds: z.number().int().min(1).max(16).optional().describe("freerouting: route this many times in parallel with different " +
-    "routing orders and keep the best (default 1). Results vary a lot with the order; 4-8 seeds cost about one run's time on a " +
-    "multi-core machine. autoroute/explore rank the runs with the free-router score, route_dsn by unrouted / violations / vias"),
+  seeds: z.number().int().min(1).max(16).optional().describe("freerouting: try this many routing orders and keep the best (default 1). " +
+    "Seeds run serially unless jobs is explicitly increased. autoroute/explore use free-router scores; route_dsn uses unrouted / violations / vias"),
+  jobs: z.number().int().min(1).max(16).optional().describe("maximum concurrent router jobs (default 1)"),
+  optimizerThreads: z.number().int().min(1).max(16).optional().describe("optimizer threads per router job (default 1); autorouting is single-threaded"),
   routerParams: z.record(z.union([z.string(), z.number(), z.boolean()])).optional().describe("extra Freerouting 2.6 settings, " +
     "passed as --router.<key>=<value>, e.g. {\"scoring.via_costs\": 50, \"autorouter.priority_net_classes\": \"USB_DP,USB_DM\"} " +
     "(dsn_prep gives every net its own class). Defaults: scoring.default_undesired_direction_trace_cost=1.25, automatic_neckdown=false; floorplan.json " +
@@ -1723,6 +1729,7 @@ flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "run the autorouter headless, import the SES and re-apply net widths. " +
   "Returns unrouted count, vias, clearance violations; with seeds > 1 (or score=true) also the free-router quality score " +
   "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score. " +
+  "Before importing, saves the full live PCB source + input DSN, checks the routing gate, and verifies the same project, PCB and unchanged content. " +
   "Importing first deletes the existing copper tracks/arcs and all vias (the router routed the board from scratch, so its result " +
   "replaces them; pours, outline and silkscreen stay), so calling it again re-routes instead of stacking copper. " +
   "imported.cleared counts what was removed. Re-run pcb_flow_stitch / pcb_flow_pours afterwards if you used them.",

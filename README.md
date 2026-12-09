@@ -43,21 +43,23 @@
 - **Python `>= 3.10`**（仅用标准库运行 `pcb-flow` 布局/铺铜计算；运行 `inventory/sync_orders.py` 在线拉取订单时额外需要 `pip install requests`）
 - **自动布线引擎（内置，无需安装 Java）**：`pcb_flow_autoroute` / `pcb_flow_explore` / `pcb_flow_route_dsn` 默认使用 [Freerouting 2.6 原生 CLI](https://github.com/freerouting/freerouting)。首次使用时从官方 GitHub 发布页下载固定版本、校验 SHA256，装到 `%LOCALAPPDATA%\easyeda-mcp\routers\`（Linux/macOS：`~/.local/share/easyeda-mcp/routers/`），之后离线可用；也可以先调 `pcb_flow_router_setup` 预装和查看版本。支持 Windows x64、Linux x64/arm64、macOS arm64/x64。Freerouting 为 GPL-3.0，作为独立进程调用，不随本仓库分发。
   - 可选引擎 [fastroute](https://github.com/parisxmas/fastroute)（Rust 移植版，`engine: "fastroute"`，同样按需下载）。用自己的二进制：设置 `FREEROUTING_CLI` / `FASTROUTE`。旧的 Freerouting 2.1.0 jar 与 Java 运行器已移除，`FREEROUTING_JAR` / `FREEROUTING_JAVA` / `JAVA21_HOME` 不再生效（设置了会在结果的 `warnings` 里提示）。
-  - 重复布线：导入新结果前先删除铜层上的旧走线、圆弧和全部过孔（布线器拿到的 DSN 本来就不含旧走线，结果是完整布线），所以多次调用 `pcb_flow_autoroute` 是替换而不是叠加；`imported.cleared` 是删掉的数量，`keepExisting: true` 保留旧走线。铺铜、板框和丝印不动；用过 `pcb_flow_stitch` 的话布线后要重新打缝合过孔。
-  - `floorplan.json` 缺失时，`pcb_flow_place_optimize` / `pcb_flow_autoroute` / `pcb_flow_pours` / `pcb_flow_silk` / `pcb_flow_stitch` 按板框自动写一份默认配置（板尺寸、边距、退火参数、默认线宽 6 mil / 间距 9 mil），并在结果里以 `floorplanCreated` 返回，之后可按需改（固定连接器、加宽电源线、加铺铜）。板框中心须在原点（`pcb_setup_board` 的 `origin: "center"`）。
+  - 重复布线：`pcb_flow_autoroute` 在导出前备份完整的当前 PCB 文档源及原始 DSN 到 `work/backups/`，只有未布通为 0、无新增间距违规且评分门槛没有失败时才允许导入。导入前在页面里复核工程 UUID、PCB UUID 和文档 SHA256；若用户切到另一块板或在布线期间修改了板子，停止导入。成功导入替换铜层旧走线、圆弧和过孔，`imported.cleared` 返回数量；`keepExisting: true` 保留旧铜。铺铜、板框和丝印不动；用过 `pcb_flow_stitch` 的话布线后要重新打缝合过孔。
+  - `floorplan.json` 缺失时，布局/布线/铺铜等步骤按当前板框生成默认配置，保留 `board_center_x/y`，并由编辑器板框与 DSN boundary 的一致外形推导 `dsn_offset_x/y`（编辑器坐标加上该值得到 DSN 坐标）。已有的非原点板可显式填写这四项，铺铜的显式 `x0/x1/y0/y1` 保持绝对编辑器坐标；旧的中心原点配置兼容。偏移无法确认时不会猜测非原点板的变换。目前 SA 布局器仍只支持中心原点，会拒绝非原点板，不会自动移动板框。可在 `target` 中写 `{projectUuid, documentUuid}` 固定该工作目录的目标 PCB。
   - `work/board.json` 保持最新：`pcb_flow_place_optimize` 先从编辑器重读（读不到时沿用旧文件并给出 `warning`），`pcb_flow_apply_placement` 应用布局后也会重读，所以新增或重新导入的器件不会漏掉，后续分析读到的也是新坐标。
   - `pcb_flow_drc` 的示例消息带实测值：对象和网络、实际间距与要求值、位置（mil）、层和图元 ID，例如 `Track(+5V): e188 to Slot Region: e1e40 distance is 0.5mil, should be >= 11.8mil @ (-397.2, 51.4) mil`。
   - `pcb_flow_drc_gate` 把编辑器 DRC 当成通过 / 不通过的门槛：先重建铺铜，再跑 DRC，和基线比。布线前对原板跑一次 `baseline: "save"`，把已有的错误（例如复制工程带来的网表不一致）记进 `work/drc_baseline.json`；之后默认 `compare`，没有哪一类错误比基线多就算通过，返回新增的类别和示例。同时把编辑器当前的 DRC 规则存到 `work/drc_rules.json`，用 free-router `fab check` 和工厂参数逐项比：`rules.limits` 是布线要守的下限（两者取严），编辑器比工厂松的项目会在 `warning` 里列出。之后 `free-router rules gen --work` 会自动按这份规则取下限。
   - 选择引擎：`engine` 参数（`freerouting` | `fastroute`），或 `floorplan.json` 的 `"router"`，或环境变量 `PCB_FLOW_ROUTER`。`optimize: false` 只布线不优化（RC4 约 1 分钟，结果确定），适合快速试布和 `pcb_flow_explore` 排序；`timeoutSec` 是时间预算，到时布线器停下并写出当前最好结果。
   - 平面：`dsn_prep.py` 把 `floorplan.json` 的 `pours` 声明为 DSN 平面，默认 `"dsn_planes": "solid"`（只放铺铜的内层标为电源层，不走信号线），电源/地网络改为「短线 + 过孔进平面」。`"shared"` 只声明平面，`"off"` 恢复旧行为。
   - 差分对：`floorplan.json` 的 `"diff_pairs"` 条目带 `width_mil` 时，`dsn_prep.py` 把两条网络的线宽设成它；`net_rules` 里单独写了的网络以 `net_rules` 为准。带 `gap_mil` 且和普通间距不同时，加一条 `(class_class (classes P N) (rule (clearance gap (type wire_wire))))`，只管 P、N 两条走线之间的最小间距。Freerouting 2.6 读这条规则，但不会把差分对并排布线。每对还写一条 `(pair <名> (nets "P" "N") (gap <gap_mil>) (max_skew <max_skew_mm 换成 mil>))`，`gap`、`max_skew` 有才写。原版 Freerouting 跳过这一段，布线结果不变；free-router 的 Freerouting 分支读它，按对拉近、绕线等长。这些字段可以用 free-router 的 `rules gen --apply` 生成。没有 `diff_pairs` 时，输出和以前完全一样。
-  - 多次试布取最好：`seeds: N`（Freerouting）用 N 种布线顺序并行布线，留下最好的一次。多核机器上 4–8 次和布一次的时间差不多。布线结果随布线顺序变化很大：RC4 上同样的参数，不同顺序的综合分相差约 25%。
+  - 多次试布取最好：`seeds: N`（Freerouting）用 N 种布线顺序试布，默认逐个执行（`jobs: 1`），每个优化器也默认 `optimizerThreads: 1`，布线器固定单线程。只有显式增大 `jobs` / `optimizerThreads` 才增加 CPU 预算；返回的 `execution` 和 `routerParams` 记录实际预算。布线结果随布线顺序变化，结果中的 `runs` 可逐个比较。
     - `pcb_flow_autoroute` / `pcb_flow_explore` 用 free-router 的质量分比较（越低越好，指标与 `free-router bench` 相同），需要安装 free-router；没装时按未布通 / 违规 / 过孔数比较。
     - `pcb_flow_route_dsn` 没有板子数据，始终按未布通 / 违规 / 过孔数比较。
     - 结果里的 `runs` 列出每一次的数据。
+  - 开发中的本地 Freerouting fork 可设置 `FREEROUTING_LOCAL_JAR`，以及可选的 `FREEROUTING_LOCAL_JAVA`（否则使用 PATH 中的 `java`）。调用使用独立参数数组，固定 `-XX:ActiveProcessorCount=1`；不覆盖已安装的原生二进制，也不修改用户的共享 `freerouting.json`。未设此变量仍用原生 CLI；旧 `FREEROUTING_JAR` 等变量继续只报告为忽略。`pcb_flow_router_setup` 会显示所选 JAR 和 Java 路径。
   - Freerouting 参数：默认 `scoring.default_undesired_direction_trace_cost=1.25`（Freerouting 自带的默认值为 2.5）。
     - 在 free-router 评测集（RC4 / H723，4 层带平面）上，换了多种布线顺序都比 2.5 少 16–18% 信号过孔、线长短 3–5%。
     - 默认关掉 `automatic_neckdown`。开着时 Freerouting 会把小引脚附近的线收窄到 3 mil，低于嘉立创的最小线宽；导入后线宽又被改回网络规则，会撞上相邻焊盘，DRC 报间距错误。关掉后评测分数没有可测的变化。
+    - 导入后的线宽恢复只处理铜层走线，优先级与 DSN 一致：显式 `net_rules` > `diff_pairs.width_mil` > 默认线宽。不会把差分阻抗线宽改回默认值，也不会改板框、丝印线宽。
     - 可用 `floorplan.json` 的 `"router_params"` 或调用参数 `routerParams` 覆盖或追加，例如 `{"autorouter.priority_net_classes": "USB_DP,USB_DM"}` 让关键网络先布、不被拆线（`dsn_prep.py` 给每个网络单独建了同名网络类）。
     - 可用的设置见 Freerouting 的 [settings.md](https://github.com/freerouting/freerouting/blob/v2.6.0/docs/settings.md)。
 - **可选（使用 `pcb_flow_analyze` 布局反馈、`pcb_flow_optimize` / `pcb_flow_verify_moves` 布局优化与验证，以及 `seeds` 多次试布打分时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
@@ -91,7 +93,7 @@ npm install
 
 ---
 
-## 3. MCP 工具一览（54 Tools）
+## 3. MCP 工具一览（55 Tools）
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|

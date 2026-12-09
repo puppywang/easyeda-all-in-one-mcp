@@ -12,11 +12,13 @@
 //   optimize {lock, free} (parts pcb_flow_optimize must not / may move)
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { cpus } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureRouter, routerName, routerStatus, routerUserData, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
 import { runPython } from "./run-python.mjs";
+import { routingBudget, localJarRuntime, mapRoutingJobs, canImportRoute } from "./router-runtime.mjs";
+import { dsnTranslationFromOutline, isNonCentred, requireDsnTranslation } from "./board-coordinates.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -26,6 +28,7 @@ const snippet = (name) => readFileSync(join(FLOW_DIR, "js", name), "utf-8").trim
 // freerouting  Freerouting 2.6 native CLI (default)      fastroute  Rust port of Freerouting (optional)
 const hms = (sec) => [sec / 3600, (sec % 3600) / 60, sec % 60].map((v) => String(Math.floor(v)).padStart(2, "0")).join(":");
 const pickEngine = (engine, spec = {}) => routerName(engine || spec.router || process.env.PCB_FLOW_ROUTER || DEFAULT_ROUTER);
+const resolveRouter = async (name) => (name === "freerouting" && localJarRuntime()) || await ensureRouter(name);
 
 // Settings that only applied to the removed Freerouting 2.1.0 jar: reported so a stale setup is noticed.
 function legacyWarnings() {
@@ -70,7 +73,8 @@ function spawnAsync(exe, args, { timeoutMs, env }) {
   });
 }
 
-async function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, optimize = true, params = {}, optimizerThreads = 16 }) {
+async function runRouter(name, runtime, dsn, ses, { passes, timeoutSec, reportPath, optimize = true, params = {}, optimizerThreads = 1 }) {
+  const { path: exe, args: prefix = [], version } = typeof runtime === "string" ? { path: runtime } : runtime;
   // the router gets the time budget itself and writes its best result; the hard kill is only a backstop
   const opts = { timeoutMs: (timeoutSec + 30) * 1000,
     env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true", FREEROUTING__USER_DATA_PATH: routerUserData() } };
@@ -78,17 +82,18 @@ async function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, 
   let p, st = {};
   if (name === "fastroute") {
     rmSync(reportPath, { force: true });
-    p = await spawnAsync(exe, ["-de", dsn, "-do", ses, "-mp", String(passes), `--max-time=${budget}`, `--report=${reportPath}`,
+    p = await spawnAsync(exe, [...prefix, "-de", dsn, "-do", ses, "-mp", String(passes), `--max-time=${budget}`, `--report=${reportPath}`,
       ...(optimize ? [] : ["--router.optimizer.enabled=false"])], opts);
     try {
       const r = JSON.parse(readFileSync(reportPath, "utf-8")).stats;
       st = { incomplete: r.unrouted, vias: r.vias, violations: r.violations - (r.violations_unfixable || 0) };
     } catch {}
   } else {
-    p = await spawnAsync(exe, ["-de", dsn, "-do", ses, `--router.autorouter.max_passes=${passes}`, `--router.job_timeout=${hms(budget)}`,
+    p = await spawnAsync(exe, [...prefix, "-de", dsn, "-do", ses, `--router.autorouter.max_passes=${passes}`, `--router.job_timeout=${hms(budget)}`,
       ...(optimize ? [] : ["--router.optimizer.enabled=false"]),
-      `--router.optimizer.max_threads=${optimizerThreads}`, "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true",
-      "--profile.allow_telemetry=false", ...routerParamArgs({ ...FREEROUTING_DEFAULTS, ...params })], opts);
+      "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true",
+      "--profile.allow_telemetry=false", ...routerParamArgs({ ...FREEROUTING_DEFAULTS, ...params,
+        max_threads: 1, "optimizer.max_threads": optimizerThreads })], opts);
     const log = p.stdout || "";
     const pre = +(log.match(/Board has (\d+) pre-existing clearance/) || [])[1] || 0; // e.g. pads inside one footprint
     const m = [...log.matchAll(/incomplete connections: (\d+), clearance violations: (\d+)/g)].pop()
@@ -96,34 +101,35 @@ async function runRouter(name, exe, dsn, ses, { passes, timeoutSec, reportPath, 
     if (m) st = { incomplete: +m[1], violations: +m[2] - pre, preExistingViolations: pre };
   }
   const sesTxt = existsSync(ses) ? readFileSync(ses, "utf-8") : "";
-  return { engine: name, version: ROUTERS[name].version, ok: p.status === 0 && !p.error && !!sesTxt, timedOut: !!p.error,
+  return { engine: name, version: version || ROUTERS[name].version, ok: p.status === 0 && !p.error && !!sesTxt, timedOut: !!p.error,
     log: p.stdout || "", sesTxt, incomplete: st.incomplete ?? null,
     vias: st.vias ?? (sesTxt ? (sesTxt.match(/\(via /g) || []).length : null), violations: st.violations ?? null,
     preExistingViolations: st.preExistingViolations };
 }
 
-// Route the same DSN `seeds` times in parallel with different routing orders (Freerouting's item_order_seed;
-// run 0 keeps the default order). Each run writes <base>_s<k>.ses / .log; a single run writes <base>.ses / .log.
-async function routeRuns(name, exe, dsn, base, { seeds = 1, passes, timeoutSec, optimize, params = {} }) {
+// Route seed order serially by default. Explicit jobs / optimizerThreads opt into a larger CPU budget.
+// Each run writes <base>_s<k>.ses / .log; a single run writes <base>.ses / .log.
+export async function routeRuns(name, runtime, dsn, base, { seeds = 1, passes, timeoutSec, optimize, params = {},
+  jobs = 1, optimizerThreads = 1 }, runner = runRouter) {
+  const budget = routingBudget({ jobs, optimizerThreads });
   const n = name === "freerouting" ? Math.max(1, Math.min(16, Math.floor(seeds || 1))) : 1;
-  const threads = Math.max(1, Math.floor((cpus().length || 2) / n));
-  return Promise.all(Array.from({ length: n }, async (_, k) => {
+  return mapRoutingJobs(Array.from({ length: n }, (_, k) => k), budget.jobs, async (k) => {
     const stem = n === 1 ? base : `${base}_s${k}`;
     const ses = `${stem}.ses`;
     rmSync(ses, { force: true }); // a stale SES from an earlier run must not be imported after a failure
     const p = k === 0 ? params : { ...params, [SEED_KEY]: k };
     const t0 = Date.now();
-    const r = await runRouter(name, exe, dsn, ses, { passes, timeoutSec, optimize, params: p, optimizerThreads: Math.min(16, threads),
+    const r = await runner(name, runtime, dsn, ses, { passes, timeoutSec, optimize, params: p, optimizerThreads: budget.optimizerThreads,
       reportPath: `${stem}.report.json` });
     writeFileSync(`${stem}.log`, r.log);
     return { ...r, seed: n === 1 ? null : k, ses, logPath: `${stem}.log`, seconds: (Date.now() - t0) / 1000 };
-  }));
+  });
 }
 
 // Best run: passes the gate (routed, nothing unrouted, no new violations), then the lowest free-router score if
 // every candidate has one, else fewest unrouted / violations / vias.
 function pickBest(runs) {
-  const gate = (r) => (r.ok && r.incomplete === 0 && (r.violations ?? 0) <= 0 ? 0 : 1);
+  const gate = (r) => canImportRoute(r) ? 0 : 1;
   const scored = runs.every((r) => !r.ok || typeof r.score === "number");
   const key = (r) => [gate(r), r.ok ? 0 : 1, r.incomplete ?? 1e9, scored ? (r.score ?? 1e9) : 0, r.violations ?? 1e9, r.vias ?? 1e9];
   return [...runs].sort((a, b) => { const x = key(a), y = key(b); for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; })[0];
@@ -140,13 +146,13 @@ export function makeFlow({ evalFn, cdpSend }) {
       const __fn = (${snippet(name)});
       try { return { __ok: true, result: await __fn(${JSON.stringify(args)}) }; }
       catch (e) { return { __error: (e && e.message) || String(e) }; } }`;
-    for (let i = 1; ; i++) {
-      let v;
-      try { v = await evalFn(src); }
-      catch (e) { if (i < 4) { await sleep(1500 * i); continue; } throw e; } // editor busy right after heavy ops
-      if (v && v.__error) throw new Error(`${name}: ${v.__error}`);
-      return v ? v.result : v;
-    }
+    // A timed-out evaluate can still be running in the page. Never replay a potentially mutating snippet.
+    // The shared-tab transport already retries only errors known to occur before dispatch.
+    let v;
+    try { v = await evalFn(src); }
+    catch (e) { throw new Error(`${name}: ${e.message}. The operation was not replayed; reconcile the editor before retrying.`); }
+    if (v && v.__error) throw new Error(`${name}: ${v.__error}`);
+    return v ? v.result : v;
   }
   const sleep = (ms) => new Promise((z) => setTimeout(z, ms));
   const w = (dir, f) => { mkdirSync(join(dir, "work"), { recursive: true }); return join(dir, "work", f); };
@@ -165,6 +171,23 @@ export function makeFlow({ evalFn, cdpSend }) {
     return found;
   };
   const spec = (dir) => JSON.parse(readFileSync(join(dir, "floorplan.json"), "utf-8"));
+
+  // Preserve the full live document source before replacing copper; never rely on an older saved project.
+  async function snapshotDocument(dir, label, withSource, expected) {
+    const current = await run("snapshot_document.js", { withSource, expected });
+    if (!withSource) return current;
+    const sha256 = createHash("sha256").update(current.source, "utf8").digest("hex");
+    if (sha256 !== current.sha256) throw new Error("PCB snapshot hash mismatch; refusing to modify the editor.");
+    const folder = join(dir, "work", "backups", `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`);
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, `${String(label).replace(/[^A-Za-z0-9_.-]/g, "_")}.pcb-source.txt`);
+    writeFileSync(file, current.source, "utf8");
+    const backup = { file, sha256, bytes: Buffer.byteLength(current.source, "utf8"),
+      identity: current.identity, saved: new Date().toISOString() };
+    writeFileSync(join(folder, "manifest.json"), JSON.stringify(backup, null, 2));
+    return { identity: current.identity, sha256, backup, folder };
+  }
+
 
   // floorplan.json missing -> write a minimal default derived from the board outline (layer 11), so a fresh
   // board can be placed and routed without hand-writing one first. Returns null when the file already exists,
@@ -187,21 +210,22 @@ export function makeFlow({ evalFn, cdpSend }) {
         "run pcb_setup_board (origin 'center') first, or write floorplan.json yourself");
     }
     const r1 = (v) => Math.round(v * 100) / 100;
+    const cx = (bb.minX + bb.maxX) / 2, cy = (bb.minY + bb.maxY) / 2;
+    const transform = dsnTranslationFromOutline((await run("export_dsn.js")).text, bb);
     const fp = {
       board_half_x: r1((bb.maxX - bb.minX) / 2), board_half_y: r1((bb.maxY - bb.minY) / 2),
+      board_center_x: r1(cx), board_center_y: r1(cy), ...(transform || {}),
       edge_margin: 40, clearance: 20, fixed: {},
       weights: { hpwl: 1, cross: 120, overlap: 30, viol: 200 }, t_start: 3000, t_end: 2,
       net_rules: { default: { width: 6, clearance: 9 } },
     };
     mkdirSync(dir, { recursive: true });
     writeFileSync(file, JSON.stringify(fp, null, 2));
-    const cx = (bb.minX + bb.maxX) / 2, cy = (bb.minY + bb.maxY) / 2;
-    const note = "default floorplan.json written from the board outline. Edit it to pin connectors (fixed: {J1: {x, y, rot}}), " +
-      "widen power nets (net_rules: {\"+5V\": {width, clearance}}) or add pours, then re-run." +
-      (Math.abs(cx) > 1 || Math.abs(cy) > 1
-        ? ` WARNING: the outline is centred at (${r1(cx)}, ${r1(cy)}) mil, but the placer assumes the board centre is the origin: ` +
-          "recreate the outline with pcb_setup_board origin 'center'."
-        : "");
+    const note = "default floorplan.json written from the current board outline, preserving its centre. " +
+      "Edit net_rules and pours as needed. " +
+      (transform ? `DSN translation is (${transform.dsn_offset_x}, ${transform.dsn_offset_y}) mil.` :
+        "The DSN translation could not be established; set dsn_offset_x/y before routing a non-centred board.") +
+      (isNonCentred(fp) ? " The current SA placer does not support non-centred boards and will refuse placement optimisation." : "");
     return { file, floorplan: fp, note };
   }
   // Every helper only computes files under work/ and runs before the step touches the editor: a failure leaves the
@@ -211,11 +235,9 @@ export function makeFlow({ evalFn, cdpSend }) {
       after: "Nothing was changed in the editor; calling the tool again is safe." });
   }
 
-  // Score routed sessions with free-router (same metrics and weights as `free-router bench`). Needs a fresh
-  // board.json of the placement that was routed, so the board is read from the editor first.
+  // Score against the board snapshot exported for this run, never against edits made while routing.
   async function scoreRuns(dir, dsn, runs) {
     try {
-      await flow.readBoard(dir);
       const sch = w(dir, "sch.json");
       for (const r of runs) {
         if (!r.ok) continue;
@@ -241,6 +263,7 @@ export function makeFlow({ evalFn, cdpSend }) {
 
     async placeOptimize(dir, { seeds = 8, iters = 30000, top = 4 } = {}) {
       const created = await ensureFloorplan(dir);
+      if (isNonCentred(spec(dir))) throw new Error("The current SA placer only supports a board centred at (0, 0). This board was not moved or re-centred.");
       // placer.py takes the parts, their ids, footprints and pad nets from board.json: read it fresh, or parts added or
       // re-imported since the last snapshot would be missing / carry stale ids that apply_placement cannot find
       let boardWarning;
@@ -266,25 +289,31 @@ export function makeFlow({ evalFn, cdpSend }) {
       return { ...res, board: await flow.readBoard(dir) };
     },
 
-    // seeds > 1: route that many times in parallel (different routing orders) and import the best; runs are
+    // seeds > 1: try different routing orders with the explicit CPU budget and import the best; runs are
     // compared with the free-router score when free-router is installed (score=true also scores a single run).
     async autoroute(dir, { tag = "route", passes = 30, timeoutSec = 150, doImport = true, engine, optimize = true, seeds = 1,
-      routerParams, score, keepExisting = false } = {}) {
+      jobs = 1, optimizerThreads = 1, routerParams, score, keepExisting = false } = {}) {
+      const execution = routingBudget({ jobs, optimizerThreads });
       const created = await ensureFloorplan(dir);
       const s = spec(dir);
+      requireDsnTranslation(s);
       const name = pickEngine(engine, s);
-      const router = await ensureRouter(name); // downloads the pinned release on first use
+      const router = await resolveRouter(name); // native by default, explicit local JAR builds stay separate
       const params = { ...(s.router_params || {}), ...(routerParams || {}) };
+      const before = await snapshotDocument(dir, tag, doImport, s.target);
+      await flow.readBoard(dir);
       const { text } = await run("export_dsn.js");
+      await run("snapshot_document.js", { expected: before.identity });
       writeFileSync(w(dir, `${tag}_raw.dsn`), text);
+      if (before.folder) writeFileSync(join(before.folder, "input_raw.dsn"), text);
       await py(dir, "dsn_prep.py", [w(dir, `${tag}_raw.dsn`), w(dir, `${tag}.dsn`), join(dir, "floorplan.json")]);
       const sesPath = w(dir, `${tag}.ses`);
       rmSync(sesPath, { force: true });
       const warn = legacyWarnings();
       if (seeds > 1 && name !== "freerouting") warn.push(`seeds apply to freerouting only; ${name} routed once`);
       const t0 = Date.now();
-      const runs = await routeRuns(name, router.path, w(dir, `${tag}.dsn`), sesPath.replace(/\.ses$/, ""),
-        { seeds, passes, timeoutSec, optimize, params });
+      const runs = await routeRuns(name, router, w(dir, `${tag}.dsn`), sesPath.replace(/\.ses$/, ""),
+        { seeds, passes, timeoutSec, optimize, params, ...execution });
       let scoring = null;
       if (runs.length > 1 || score) {
         scoring = await scoreRuns(dir, w(dir, `${tag}.dsn`), runs);
@@ -295,18 +324,29 @@ export function makeFlow({ evalFn, cdpSend }) {
         writeFileSync(sesPath, best.sesTxt);
         writeFileSync(w(dir, `${tag}.log`), best.log);
       }
-      const res = { tag, engine: `${best.engine} ${best.version}`, routed: best.ok, timedOut: best.timedOut,
+      const res = { tag, engine: `${best.engine} ${best.version}`, execution, routed: best.ok, timedOut: best.timedOut,
         seconds: (Date.now() - t0) / 1000, incomplete: best.incomplete, vias: best.vias, clearanceViolations: best.violations,
         ...(typeof best.score === "number" ? { score: best.score, scoreRoute: best.scoreRoute, gate: best.gate } : {}),
-        ses: sesPath, routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params } : undefined,
+        ses: sesPath, routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params,
+          max_threads: 1, "optimizer.max_threads": optimizerThreads } : undefined,
+        ...(router.jar ? { localJar: { path: router.jar, java: router.path } } : {}),
         ...(runs.length > 1 ? { bestSeed: best.seed, runs: runs.map(runSummary) } : {}),
         ...(router.downloaded ? { installed: router.path } : {}) };
       if (warn.length) res.warnings = warn;
       if (created) res.floorplanCreated = created;
-      if (res.routed && doImport) {
-        // the router saw no existing wiring (dsn_prep strips it), so its SES is the full routing: replace, don't stack
-        res.imported = await run("import_ses.js", { ses: best.sesTxt, clear: !keepExisting });
-        res.widths = await run("set_widths.js", { rules: s.net_rules }); // SES import resets widths to default
+      if (before.backup) res.backup = before.backup;
+      if (doImport && !canImportRoute(best)) {
+        res.importBlocked = "The routing gate did not pass (zero unrouted and no new clearance violations required); the PCB was not modified.";
+      } else if (doImport) {
+        // Validate project, active PCB and its full content again in the same page call that removes copper.
+        try {
+          res.imported = await run("import_ses.js", { ses: best.sesTxt, clear: !keepExisting,
+            expected: { ...before.identity, sha256: before.sha256 } });
+          await run("snapshot_document.js", { expected: before.identity });
+          res.widths = await run("set_widths.js", { rules: s.net_rules, diffPairs: s.diff_pairs, expected: before.identity });
+        } catch (e) {
+          throw new Error(`${e.message} PCB source backup: ${before.backup.file}; routed SES: ${sesPath}. Do not replay until the editor state is reconciled.`);
+        }
       }
       return res;
     },
@@ -335,11 +375,16 @@ export function makeFlow({ evalFn, cdpSend }) {
       const key = (r) => [r.incomplete ?? 1e9, scored ? (r.score ?? 1e9) : 0, r.vias ?? 1e9, r.placeCost.hpwl];
       rows.sort((a, b) => { const x = key(a), y = key(b); for (let k = 0; k < x.length; k++) if (x[k] !== y[k]) return x[k] - y[k]; return 0; });
       const best = rows[0];
+      if (!best || !canImportRoute({ ok: best.routed, incomplete: best.incomplete, violations: best.clearanceViolations, gate: best.gate })) {
+        return { ranking: rows, importBlocked: "No candidate passed the routing gate; no SES was imported." };
+      }
       await flow.applyPlacement(dir, best.seed);
-      // import the very SES that won instead of routing again (the optimizer is multi-threaded, not reproducible)
-      const final = { ...best,
-        imported: await run("import_ses.js", { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8") }),
-        widths: await run("set_widths.js", { rules: spec(dir).net_rules }) };
+      const before = await snapshotDocument(dir, "explore-winner", true, spec(dir).target);
+      // Import the exact winning SES, with the same identity/content protection as autoroute.
+      const final = { ...best, backup: before.backup,
+        imported: await run("import_ses.js", { ses: readFileSync(w(dir, `${best.tag}.ses`), "utf-8"),
+          expected: { ...before.identity, sha256: before.sha256 } }),
+        widths: await run("set_widths.js", { rules: spec(dir).net_rules, diffPairs: spec(dir).diff_pairs, expected: before.identity }) };
       writeFileSync(w(dir, "explore.json"), JSON.stringify({ rows, best: best.seed, final }, null, 1));
       return { ranking: rows.map(({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score }) => ({ seed, placeCost, incomplete, vias, viasPerTrial, clearanceViolations, score })), best: best.seed, final };
     },
@@ -350,8 +395,10 @@ export function makeFlow({ evalFn, cdpSend }) {
       const out = {};
       for (const n of names) {
         try {
-          const r = download && (engine || n === DEFAULT_ROUTER) ? await ensureRouter(n) : routerStatus(n);
-          out[n] = { version: r.version, path: r.path, source: r.source, downloaded: !!r.downloaded, home: ROUTERS[n].home, license: ROUTERS[n].license };
+          const r = (n === "freerouting" && localJarRuntime()) ||
+            (download && (engine || n === DEFAULT_ROUTER) ? await ensureRouter(n) : routerStatus(n));
+          out[n] = { version: r.version, path: r.path, ...(r.jar ? { jar: r.jar, args: r.args } : {}), source: r.source,
+            downloaded: !!r.downloaded, home: ROUTERS[n].home, license: ROUTERS[n].license };
         } catch (e) {
           out[n] = { error: e.message, ...routerStatus(n) };
         }
@@ -361,16 +408,18 @@ export function makeFlow({ evalFn, cdpSend }) {
     },
 
     // Route any Specctra DSN file (EasyEDA, KiCad, ...) to a SES without the editor.
-    async routeDsn({ dsn, ses, engine, passes = 30, timeoutSec = 150, optimize = true, seeds = 1, routerParams }) {
+    async routeDsn({ dsn, ses, engine, passes = 30, timeoutSec = 150, optimize = true, seeds = 1,
+      jobs = 1, optimizerThreads = 1, routerParams }) {
+      const execution = routingBudget({ jobs, optimizerThreads });
       if (!existsSync(dsn)) throw new Error(`DSN not found: ${dsn}`);
       const name = pickEngine(engine);
-      const router = await ensureRouter(name);
+      const router = await resolveRouter(name);
       const sesPath = ses || dsn.replace(/\.dsn$/i, "") + ".ses";
       const base = sesPath.replace(/\.ses$/i, "");
       rmSync(sesPath, { force: true });
       const params = routerParams || {};
       const t0 = Date.now();
-      const runs = await routeRuns(name, router.path, dsn, base, { seeds, passes, timeoutSec, optimize, params });
+      const runs = await routeRuns(name, router, dsn, base, { seeds, passes, timeoutSec, optimize, params, ...execution });
       const best = pickBest(runs); // no board.json here: ranked by unrouted / violations / vias
       if (runs.length > 1 && best.ok) {
         writeFileSync(sesPath, best.sesTxt);
@@ -378,10 +427,12 @@ export function makeFlow({ evalFn, cdpSend }) {
       }
       const warn = legacyWarnings();
       if (seeds > 1 && name !== "freerouting") warn.push(`seeds apply to freerouting only; ${name} routed once`);
-      return { engine: `${best.engine} ${best.version}`, routed: best.ok, timedOut: best.timedOut, seconds: (Date.now() - t0) / 1000,
+      return { engine: `${best.engine} ${best.version}`, execution, routed: best.ok, timedOut: best.timedOut, seconds: (Date.now() - t0) / 1000,
         incomplete: best.incomplete, vias: best.vias, clearanceViolations: best.violations, preExistingViolations: best.preExistingViolations,
         ses: best.ok ? sesPath : null, log: base + ".log",
-        routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params } : undefined,
+        routerParams: name === "freerouting" ? { ...FREEROUTING_DEFAULTS, ...params,
+          max_threads: 1, "optimizer.max_threads": optimizerThreads } : undefined,
+        ...(router.jar ? { localJar: { path: router.jar, java: router.path } } : {}),
         ...(runs.length > 1 ? { bestSeed: best.seed, runs: runs.map(runSummary) } : {}),
         ...(router.downloaded ? { installed: router.path } : {}), ...(warn.length ? { warnings: warn } : {}) };
     },
@@ -389,7 +440,9 @@ export function makeFlow({ evalFn, cdpSend }) {
     async pours(dir) {
       await ensureFloorplan(dir);
       const s = spec(dir);
-      const made = await run("pours.js", { half_x: s.board_half_x ?? s.board_half, half_y: s.board_half_y ?? s.board_half, pours: s.pours || [] });
+      const { identity } = await run("snapshot_document.js", { expected: s.target });
+      const made = await run("pours.js", { half_x: s.board_half_x ?? s.board_half, half_y: s.board_half_y ?? s.board_half,
+        center_x: s.board_center_x || 0, center_y: s.board_center_y || 0, pours: s.pours || [], expected: identity });
       return { made, rebuild: await flow.rebuildPours() };
     },
 

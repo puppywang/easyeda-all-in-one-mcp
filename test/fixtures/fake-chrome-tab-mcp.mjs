@@ -28,6 +28,7 @@ tool("detach_tab", { session_id: z.string() }, () => ok({ detached: true }));
 tool("send_cdp", { session_id: z.string(), method: z.string(), params: z.any(), timeout_ms: z.number() }, (a, s) => {
   const next = s.sendResults.shift() ?? "ok";
   save(s);
+  if (next && typeof next === "object") return ok({ result: { value: next.value } });
   return next === "ok" ? ok({ result: { value: a.method } }) : fail(next.slice(4));
 });
 

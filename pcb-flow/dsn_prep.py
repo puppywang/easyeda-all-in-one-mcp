@@ -5,9 +5,10 @@
 - applies floorplan.json "diff_pairs" width_mil / gap_mil (see pair_widths, apply_diff_pairs)
   and declares each pair with its gap / max skew (see declare_pairs; read by our Freerouting fork)
 - adds a copper keepout over the isolation barrier strip
-EasyEDA DSN origin is the board's lower-left corner, so board-centre coords are shifted by board_half.
+Editor coordinates use board_center; DSN transforms use explicit dsn_offset_x/y when supplied.
+Legacy centred boards retain their board_half translation.
 """
-import json, re, sys
+import json, math, re, sys
 
 
 def strip_block(text, head):
@@ -30,6 +31,22 @@ def _dsn_layer_name(layer_id):
     return {1: "TopLayer", 2: "BottomLayer"}.get(lid, f"Inner{lid - 14}" if 15 <= lid <= 46 else str(layer_id))
 
 
+def dsn_offset(spec):
+    """Translate editor coordinates to DSN. Never guess the offset of a non-centred board."""
+    hx = spec.get("board_half_x", spec.get("board_half"))
+    hy = spec.get("board_half_y", spec.get("board_half"))
+    explicit = "dsn_offset_x" in spec or "dsn_offset_y" in spec
+    if explicit:
+        values = (spec.get("dsn_offset_x"), spec.get("dsn_offset_y"))
+    else:
+        if abs(spec.get("board_center_x", 0)) > 1e-6 or abs(spec.get("board_center_y", 0)) > 1e-6:
+            raise ValueError("A non-centred board requires explicit dsn_offset_x and dsn_offset_y; snapshot the DSN/editor coordinate transform first.")
+        values = (hx, hy)
+    if any(not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+        raise ValueError("DSN offsets must be two finite numbers (legacy boards need board_half_x/y).")
+    return values
+
+
 def declare_planes(t, spec):
     """Declare floorplan "pours" as Specctra planes, so the router connects their nets with a short stub + via
     instead of routing them as long signal traces. EasyEDA exports every copper layer as a plain signal layer
@@ -45,11 +62,13 @@ def declare_planes(t, spec):
         return t, []
     hx = spec.get("board_half_x", spec.get("board_half"))
     hy = spec.get("board_half_y", spec.get("board_half"))
+    cx, cy = spec.get("board_center_x", 0), spec.get("board_center_y", 0)
+    dx, dy = dsn_offset(spec)
     layer_names = set(re.findall(r"\(layer (\S+)\s*\(type", t))
     planes, done = [], []
     for p in pours:
-        x0, x1 = p.get("x0", -hx) + hx, p.get("x1", hx) + hx
-        y0, y1 = p.get("y0", -hy) + hy, p.get("y1", hy) + hy
+        x0, x1 = p.get("x0", cx - hx) + dx, p.get("x1", cx + hx) + dx
+        y0, y1 = p.get("y0", cy - hy) + dy, p.get("y1", cy + hy) + dy
         for lid in p.get("layers") or []:
             lay = _dsn_layer_name(lid)
             if lay not in layer_names:
@@ -230,8 +249,11 @@ def main(src, dst, spec_path, planes=None):
     if spec.get("barrier"):
         hx = spec.get("board_half_x", spec.get("board_half"))
         hy = spec.get("board_half_y", spec.get("board_half"))
-        x0, x1 = spec["barrier"][0] + hx, spec["barrier"][1] + hx
-        keepout = f"    (keepout \"isolation\" (rect signal {x0} 0 {x1} {2 * hy}))\n"
+        dx, dy = dsn_offset(spec)
+        cy = spec.get("board_center_y", 0)
+        x0, x1 = spec["barrier"][0] + dx, spec["barrier"][1] + dx
+        y0, y1 = cy - hy + dy, cy + hy + dy
+        keepout = f"    (keepout \"isolation\" (rect signal {x0} {y0} {x1} {y1}))\n"
         t = t.replace("    (layer TopLayer", keepout + "    (layer TopLayer", 1)
         print(f"classes rewritten: {n}, keepout x=[{x0},{x1}] (DSN coords), npth expanded: {npth_expanded}")
     else:
