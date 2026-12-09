@@ -1,29 +1,51 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
-// Errors chrome-tab-mcp raises before a command reaches the page: the session's lease lapsed (idle_timeout), it was
-// detached, or the bridge restarted and no longer knows it. The command did not run, so it is safe to attach again
-// and send it once more. "Debugger detached while command was running" and timeouts are ambiguous: never replayed.
+// These errors mean the command did not reach the page; ambiguous timeouts are never replayed.
 export const NOT_SENT = /Debugger session (detached: |is detached|expired)|Unknown session or session belongs/;
+export const FOCUS_EMULATION_METHOD = "Emulation.setFocusEmulationEnabled";
 const RENEW_MARGIN_MS = 15000;
+const FOCUS_TIMEOUT_MS = 5000;
 
-// Reuse a user-shared EDA tab without enabling a Chrome debugging port.
+// Reuse a user-shared EDA tab without enabling a Chrome debugging port or moving it to the foreground.
 export function sharedEditor(entry, { now = Date.now } = {}) {
-  let client, session, connecting, ttlMs = 0, lastUse = 0;
+  let client, session, connecting, closing, ttlMs = 0, lastUse = 0;
 
-  async function call(name, args) {
-    const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 65000 });
+  async function call(name, args, { connection = client, timeout = 65000 } = {}) {
+    const response = await connection.callTool({ name, arguments: args }, undefined, { timeout });
     const value = response.content?.[0]?.text;
     if (response.isError || typeof value !== "string") throw new Error(value || name + " failed");
     return JSON.parse(value);
   }
 
-  async function close() {
-    const id = session;
-    session = undefined;
-    if (client && id) await call("detach_tab", { session_id: id }).catch(() => {});
-    if (client) await client.close().catch(() => {});
+  function close() {
+    if (closing) return closing;
+    const connection = client, id = session;
     client = undefined;
+    session = undefined;
+    closing = (async () => {
+      const result = { focusDisabled: false, detached: false, errors: [] };
+      if (!connection) return result;
+      if (id) {
+        try {
+          await call("send_cdp", { session_id: id, method: FOCUS_EMULATION_METHOD, params: { enabled: false },
+            timeout_ms: FOCUS_TIMEOUT_MS }, { connection, timeout: FOCUS_TIMEOUT_MS + 2000 });
+          result.focusDisabled = true;
+        } catch (error) { result.errors.push("disable focus: " + String(error?.message || error)); }
+        // Still detach if the disable response was lost or the lease is already gone.
+        try {
+          await call("detach_tab", { session_id: id }, { connection, timeout: FOCUS_TIMEOUT_MS + 2000 });
+          result.detached = true;
+        } catch (error) { result.errors.push("detach: " + String(error?.message || error)); }
+      }
+      try { await connection.close(); }
+      catch (error) { result.errors.push("close bridge: " + String(error?.message || error)); }
+      if (id && !result.focusDisabled && !result.detached) {
+        console.error("[shared-editor] Could not confirm focus cleanup: " + result.errors.join("; "));
+      }
+      return result;
+    })().finally(() => { closing = undefined; });
+    return closing;
   }
 
   async function connect() {
@@ -52,11 +74,21 @@ export function sharedEditor(entry, { now = Date.now } = {}) {
     const ttl_seconds = Math.min(1800, Math.max(30, Number.isFinite(rawTtl) ? Math.round(rawTtl) : 600));
     session = (await call("attach_tab", { ...matches[0], ttl_seconds })).session_id;
     ttlMs = ttl_seconds * 1000;
+    // EDA's async callbacks can be severely throttled while document.hidden is true.
+    // The target-local emulation keeps callbacks active without Page.bringToFront.
+    try {
+      await call("send_cdp", { session_id: session, method: FOCUS_EMULATION_METHOD,
+        params: { enabled: true }, timeout_ms: FOCUS_TIMEOUT_MS }, { timeout: FOCUS_TIMEOUT_MS + 2000 });
+    } catch (error) {
+      throw new Error("Could not enable EDA focus emulation; SDK request was not sent: " + String(error?.message || error));
+    }
     lastUse = now();
   }
 
   async function ensureSession() {
-    // the lease lapses after ttl without a command: start a fresh one instead of failing the first call after a pause
+    if (closing) await closing;
+    // A session ID exists before focus setup finishes: concurrent callers must join setup first.
+    if (connecting) { await connecting; return; }
     if (session && now() - lastUse > ttlMs - RENEW_MARGIN_MS) await close();
     if (session) return;
     connecting ??= connect().catch(async (error) => {
@@ -71,14 +103,13 @@ export function sharedEditor(entry, { now = Date.now } = {}) {
       for (let attempt = 0; ; attempt++) {
         await ensureSession();
         const id = session;
-        lastUse = now(); // chrome-tab-mcp renews the lease when the command starts
+        lastUse = now();
         try {
           return await call("send_cdp", { session_id: id, method, params, timeout_ms: 55000 });
         } catch (error) {
           const message = String(error?.message || error);
-          // drop the session only if no concurrent call has replaced it already
           if (/detach|disconnect|unknown session|expired|timed out|timeout/i.test(message) && session === id) await close();
-          if (attempt === 0 && NOT_SENT.test(message)) continue; // never ran: attach again and send it once more
+          if (attempt === 0 && NOT_SENT.test(message)) continue;
           throw error;
         }
       }

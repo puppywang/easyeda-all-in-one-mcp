@@ -28,7 +28,7 @@ test("sch_delete dispatches a scalar or batch once, rejects empty IDs, and never
     env: { ...process.env, EASYEDA_PROFILE_ID: "p1", EASYEDA_SHARED_TAB_ID: "7", EASYEDA_CHROME_TABS_MCP: bridge },
     stderr: "pipe",
   });
-  const sent = () => JSON.parse(readFileSync(state, "utf8")).log.filter(e => e.name === "send_cdp");
+  const sent = () => JSON.parse(readFileSync(state, "utf8")).log.filter(e => e.name === "send_cdp" && e.args.method === "Runtime.evaluate");
   try {
     await client.connect(transport);
     const cases = [

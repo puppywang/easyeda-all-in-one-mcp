@@ -38,12 +38,14 @@ test("stdio tools expose the DRC gate and CPU budget; an ambiguous page error is
     const result = await client.callTool({ name: "eda_call", arguments: { namespace: "pcb_PrimitiveLine", method: "create", args: [] } });
     assert.match(result.content[0].text, /exception after writing/);
     const log = JSON.parse(readFileSync(state, "utf8")).log;
-    assert.equal(log.filter(e => e.name === "send_cdp").length, 1);
+    assert.equal(log.filter(e => e.name === "send_cdp" && e.args.method === "Runtime.evaluate").length, 1);
   } finally { await client.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("native CDP does not reconnect and replay an operation after a page exception", async () => {
+for (const scenario of ["page exception", "normal close", "focus setup failure"]) {
+test("native CDP focus lifecycle and no replay: " + scenario, async () => {
   let operations = 0;
+  const focus = [];
   const sockets = new Set();
   let port;
   const server = createServer((req, res) => {
@@ -56,8 +58,19 @@ test("native CDP does not reconnect and replay an operation after a page excepti
     socket.on("close", () => sockets.delete(socket));
     socket.on("message", data => {
       const command = JSON.parse(data);
+      if (command.method === "Emulation.setFocusEmulationEnabled") {
+        focus.push(command.params.enabled);
+        if (scenario === "focus setup failure" && command.params.enabled) {
+          socket.send(JSON.stringify({ id: command.id, error: { message: "Focus emulation unavailable" } }));
+        } else socket.send(JSON.stringify({ id: command.id, result: {} }));
+        return;
+      }
       operations++;
-      socket.send(JSON.stringify({ id: command.id, result: { exceptionDetails: { text: "page threw after changing copper" } } }));
+      assert.deepEqual(focus, [true], "focus must be acknowledged before the SDK request");
+      const result = scenario === "page exception"
+        ? { exceptionDetails: { text: "page threw after changing copper" } }
+        : { result: { value: { __ok: true, result: true } } };
+      socket.send(JSON.stringify({ id: command.id, result }));
     });
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -69,13 +82,21 @@ test("native CDP does not reconnect and replay an operation after a page excepti
   try {
     await client.connect(transport);
     const result = await client.callTool({ name: "eda_call", arguments: { namespace: "pcb_PrimitiveLine", method: "create", args: [] } });
-    assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /page threw after changing copper/);
-    assert.equal(operations, 1);
+    if (scenario === "normal close") {
+      assert.notEqual(result.isError, true);
+      assert.deepEqual(JSON.parse(result.content[0].text), { __ok: true, result: true });
+    } else {
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, scenario === "page exception"
+        ? /page threw after changing copper/ : /SDK request was not sent: Focus emulation unavailable/);
+    }
+    assert.equal(operations, scenario === "focus setup failure" ? 0 : 1);
   } finally {
     await client.close();
     for (const socket of sockets) socket.terminate();
     await new Promise(resolve => ws.close(resolve));
     await new Promise(resolve => server.close(resolve));
   }
+  assert.deepEqual(focus, [true, false]);
 });
+}

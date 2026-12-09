@@ -11,7 +11,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { makeFlow } from "../pcb-flow/flow.mjs";
-import { sharedEditor } from "./shared-editor.mjs";
+import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
 import { makeSchematicUpdater } from "./schematic-update.mjs";
 import { placeSchematicComponent } from "./schematic-place.mjs";
@@ -91,6 +91,7 @@ const PAGE_MATCH = process.env.EASYEDA_PAGE_MATCH || "lceda.cn/editor";
 
 // ---------- CDP connection ----------
 let conn = null; // { ws, url, nextId, pending }
+let nativeConnecting, nativeClosing;
 
 async function findEditorWsUrl() {
   const res = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
@@ -122,32 +123,68 @@ function connect(wsUrl) {
         else res(msg.result);
       }
     });
-    ws.on("error", (e) => { if (conn === state) conn = null; reject(e); });
-    ws.on("close", () => { if (conn === state) conn = null; });
+    const disconnected = (error) => {
+      if (conn === state) conn = null;
+      for (const pending of state.pending.values()) pending.reject(error);
+      state.pending.clear();
+    };
+    ws.on("error", (e) => { disconnected(e); reject(e); });
+    ws.on("close", () => disconnected(new Error("CDP connection closed; operation outcome may be unknown")));
   });
+}
+
+async function closeNativeConnection(state = conn) {
+  if (!state) return;
+  if (state.closing) return await state.closing;
+  if (conn === state) conn = null;
+  state.closing = (async () => {
+    if (state.ws.readyState === WebSocket.OPEN) {
+      try { await send(state, FOCUS_EMULATION_METHOD, { enabled: false }, 5000); }
+      catch (error) { console.error("[native-editor] Focus disable was not acknowledged before disconnect: " + error.message); }
+    }
+    state.ws.terminate();
+  })();
+  nativeClosing = state.closing;
+  try { await state.closing; }
+  finally { if (nativeClosing === state.closing) nativeClosing = undefined; }
 }
 
 async function getConn() {
   if (sharedTab) return sharedTab;
+  if (nativeClosing) await nativeClosing;
+  if (nativeConnecting) return await nativeConnecting;
   if (conn && conn.ws.readyState === WebSocket.OPEN) return conn;
-  const wsUrl = await findEditorWsUrl();
-  conn = await connect(wsUrl);
-  return conn;
+  nativeConnecting = (async () => {
+    const state = await connect(await findEditorWsUrl());
+    try { await send(state, FOCUS_EMULATION_METHOD, { enabled: true }, 5000); }
+    catch (error) {
+      await closeNativeConnection(state);
+      throw new Error("Could not enable EDA focus emulation; SDK request was not sent: " + error.message);
+    }
+    conn = state;
+    return state;
+  })().finally(() => { nativeConnecting = undefined; });
+  return await nativeConnecting;
 }
 
-function send(state, method, params) {
+function send(state, method, params, timeoutMs = 120000) {
   if (sharedTab && state === sharedTab) return sharedTab.send(method, params);
   const id = state.nextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       state.pending.delete(id);
       reject(new Error(`CDP timeout: ${method}`));
-    }, 120000);
+    }, timeoutMs);
     state.pending.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
       reject: (e) => { clearTimeout(timer); reject(e); },
     });
-    state.ws.send(JSON.stringify({ id, method, params }));
+    state.ws.send(JSON.stringify({ id, method, params }), (error) => {
+      if (!error || !state.pending.has(id)) return;
+      const pending = state.pending.get(id);
+      state.pending.delete(id);
+      pending.reject(error);
+    });
   });
 }
 
@@ -155,8 +192,9 @@ function send(state, method, params) {
 // docKind recovery is allowed only for an explicit pre-dispatch failure. An exception can follow a partial write.
 async function cdpEval(asyncFnSrc, docKind) {
   const expression = `(${asyncFnSrc})()`;
+  let activeConnection;
   const doEval = async () => {
-    const c = await getConn();
+    const c = activeConnection = await getConn();
     const r = await send(c, "Runtime.evaluate", {
       expression,
       awaitPromise: true,
@@ -171,7 +209,7 @@ async function cdpEval(asyncFnSrc, docKind) {
   };
   const run = async () => {
     try { return await doEval(); }
-    catch (e) { if (!sharedTab) conn = null; throw e; } // outcome may be unknown: reconnect on the next call, never replay
+    catch (e) { if (!sharedTab) await closeNativeConnection(activeConnection); throw e; } // outcome may be unknown: clean up, never replay
   };
   let val = await run();
   if (docKind && val && typeof val === "object" && val.__notDispatched === true && "__error" in val) {
@@ -558,7 +596,7 @@ server.registerTool("sch_create_net_port", { title: "Create a net port (named si
   inputSchema: { direction: z.enum(["BI", "IN", "OUT"]), net: z.string(), x: z.number(), y: z.number(), rotation: z.number().optional(), mirror: z.boolean().optional() } },
   async ({ direction, net, x, y, rotation = 0, mirror = false }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetPort", [direction, net, x, y, rotation, mirror]))));
 
-server.registerTool("sch_delete", { title: "Delete schematic primitives", description: "Delete one primitive ID or a nonempty array of IDs of the same kind in one SDK call. kind: 'component' (default, also flags/ports), 'wire', 'rectangle', or 'text'. Acts on the active schematic page. SDK true does not prove every LINE segment of an aggregated WIRE was removed; verify source LINE IDs. After an uncertain outcome, read back the remaining IDs before another deletion.",
+server.registerTool("sch_delete", { title: "Delete schematic primitives", description: "Delete one primitive ID or a nonempty array of IDs of the same kind in one SDK call. kind: 'component' (default, also flags/ports), 'wire', 'rectangle', or 'text'. Acts on the active schematic page. For wires, pass WIRE primitive IDs from getAll/getState_PrimitiveId, never source LINE IDs; source geometry is only for readback verification. A timeout does not cancel in-page async work. After an uncertain outcome, inspect the running operation and remaining IDs before another deletion.",
   inputSchema: { primitiveId: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]), kind: z.enum(["component", "wire", "rectangle", "text"]).optional() } },
   async ({ primitiveId, kind }) => {
     const ns = kind === "wire" ? "sch_PrimitiveWire" : kind === "rectangle" ? "sch_PrimitiveRectangle" : kind === "text" ? "sch_PrimitiveText" : "sch_PrimitiveComponent";
@@ -1988,17 +2026,15 @@ server.registerTool("pcb_order_jlc", {
 });
 
 const transport = new StdioServerTransport();
-if (sharedTab) {
-  let closed = false;
-  const cleanup = async (exitAfter = false) => {
-    if (!closed) {
-      closed = true;
-      await sharedTab.close().catch(() => {});
-    }
-    if (exitAfter) process.exit(0);
-  };
-  process.stdin.once("end", () => { void cleanup(true); });
-  process.once("SIGINT", () => { void cleanup(true); });
-  process.once("SIGTERM", () => { void cleanup(true); });
-}
+let cleanupPromise;
+const cleanup = async () => {
+  cleanupPromise ??= (sharedTab ? sharedTab.close() : closeNativeConnection()).catch((error) => {
+    console.error("[easyeda-mcp] Editor connection cleanup failed: " + error.message);
+  });
+  await cleanupPromise;
+  process.exit(0);
+};
+process.stdin.once("end", () => { void cleanup(); });
+process.once("SIGINT", () => { void cleanup(); });
+process.once("SIGTERM", () => { void cleanup(); });
 await server.connect(transport);
