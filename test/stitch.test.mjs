@@ -268,6 +268,24 @@ test("native DRC compares connectivity identities and refuses still-open targets
   assert.throws(() => verifyStitchDrc(geom, summarizeStitchDrc([]), plan, []), /zero native/);
   assert.throws(() => summarizeStitchDrc([{ name: "Connection Error", count: 2, list: [] }]), /incomplete/);
 });
+test("a whole-net differential-pair length error is not geometry but must stay identical", () => {
+  const f = fixture(), plan = makeStitchPlan(f.snapshot, f.spec);
+  // Shape of the actual EasyEDA Pro result for the branched Type-C pair.
+  const length = (nets, extra = []) => summarizeStitchDrc([{ name: "Differential Pair Error", count: 1 + extra.length, list: [
+    { name: "Track to Track", count: 1 + extra.length, list: [{ errorType: "Differential Pair Error", objs: nets,
+      explanation: { param: { type: "DifferentPairLengthError", width: "27.8mil", shouldBe: "<=10mil" } } }, ...extra] }] }]);
+  const base = length(["HSD0-", "HSD0+"]);
+  assert.equal(base.geometric, 0);
+  assert.deepEqual(base.pairLengthKeys, [JSON.stringify([["Differential Pair Error", "Track to Track"], ["HSD0+", "HSD0-"]])]);
+  assert.equal(verifyStitchDrc(base, length(["HSD0+", "HSD0-"]), { operations: [] }, []).unchangedPairLengthErrors, 1);
+  assert.throws(() => verifyStitchDrc(base, summarizeStitchDrc([]), { operations: [] }, []), /length errors/);
+  assert.throws(() => verifyStitchDrc(base, length(["HSD1-", "HSD1+"]), { operations: [] }, []), /length errors/);
+  // Any other differential-pair error in the same category is still geometry.
+  const gap = length(["HSD0-", "HSD0+"], [{ objs: ["a", "b"], explanation: { param: { type: "DifferentPairGapError" } } }]);
+  assert.equal(gap.geometric, 1);
+  assert.throws(() => verifyStitchDrc(gap, gap, plan, []), /zero native/);
+  assert.throws(() => length(["HSD0+"]), /stable net identities/);
+});
 test("serialized browser prelude contains the same guarded implementation", async () => {
   const x = fakeEditor(fixture());
   const invoke = new Function("r", "crypto", "TextEncoder", STITCH_PRELUDE + "\nreturn dispatchStitchExecution;")(x.r, webcrypto, TextEncoder);

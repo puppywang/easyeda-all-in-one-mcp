@@ -48,7 +48,7 @@ export function verifyStitchPrimitive(rec, item) {
 }
 export function summarizeStitchDrc(raw) {
   if (!Array.isArray(raw)) throw new Error("Native DRC did not return an array.");
-  const categories = [], connectionKeys = [], connectionIds = new Set();
+  const categories = [], connectionKeys = [], connectionIds = new Set(), pairLengthKeys = [];
   const visit = (items, path = []) => {
     for (const x of items) {
       if (!x || typeof x.name !== "string" || !Array.isArray(x.list)) throw new Error("Unsupported native DRC result.");
@@ -60,7 +60,16 @@ export function summarizeStitchDrc(raw) {
       if (!Number.isInteger(x.count) || x.count < 0 || x.count !== x.list.length)
         throw new Error("Native DRC detail count is incomplete.");
       const connection = /^(Connection Error|连接错误|连通性错误)$/i.test(parts[0]);
-      categories.push({ category: parts.join(" / "), count: x.count, connection });
+      // A differential-pair length tolerance is a whole-net length comparison, not copper geometry: stitching
+      // vias cannot change it. It is kept apart by its machine type only and must stay identical.
+      const pairLength = connection ? 0 : x.list.filter(e => e?.explanation?.param?.type === "DifferentPairLengthError").length;
+      for (const error of connection ? [] : x.list.filter(e => e?.explanation?.param?.type === "DifferentPairLengthError")) {
+        if (!Array.isArray(error.objs) || error.objs.length !== 2 || !error.objs.every(v => typeof v === "string"))
+          throw new Error("Native pair length error has no stable net identities.");
+        pairLengthKeys.push(JSON.stringify([parts, [...error.objs].sort()]));
+      }
+      categories.push({ category: parts.join(" / "), count: x.count - pairLength, connection });
+      if (pairLength) categories.push({ category: parts.join(" / ") + " (length)", count: pairLength, connection: false, pairLength: true });
       if (connection) for (const error of x.list) {
         if (!Array.isArray(error.objs) || !error.objs.length || !error.objs.every(v => typeof v === "string"))
           throw new Error("Native connection error has no stable primitive identities.");
@@ -71,12 +80,16 @@ export function summarizeStitchDrc(raw) {
     }
   };
   visit(raw);
-  return { categories, geometric: categories.filter(v => !v.connection).reduce((n, v) => n + v.count, 0),
+  return { categories: categories.filter(v => v.count || !v.pairLength),
+    geometric: categories.filter(v => !v.connection && !v.pairLength).reduce((n, v) => n + v.count, 0),
     connections: categories.filter(v => v.connection).reduce((n, v) => n + v.count, 0),
+    pairLengthKeys: pairLengthKeys.sort(),
     connectionKeys: [...new Set(connectionKeys)].sort(), connectionIds: [...connectionIds].sort() };
 }
 export function verifyStitchDrc(before, after, plan, created) {
   if (before.geometric || after.geometric) throw new Error("Stitching requires zero native geometric DRC errors before and after.");
+  if (JSON.stringify(before.pairLengthKeys || []) !== JSON.stringify(after.pairLengthKeys || []))
+    throw new Error("Stitching changed the native differential-pair length errors.");
   const old = new Set(before.connectionKeys);
   const added = after.connectionKeys.filter(v => !old.has(v));
   if (added.length || after.connections > before.connections) throw new Error("Stitching introduced a native connectivity error.");
@@ -85,6 +98,7 @@ export function verifyStitchDrc(before, after, plan, created) {
   if (unconnected.length) throw new Error("A target pad or return via remains disconnected: " + unconnected.join(", "));
   return { pass: true, beforeGeometry: before.geometric, afterGeometry: after.geometric,
     beforeConnections: before.connections, afterConnections: after.connections,
+    unchangedPairLengthErrors: (after.pairLengthKeys || []).length,
     newConnectionIdentities: added.length, connectedTargets: plan.operations.length };
 }
 export async function readStitchSource(r, identity) {
