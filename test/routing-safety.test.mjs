@@ -9,6 +9,7 @@ import { makeFlow, routeRuns } from "../pcb-flow/flow.mjs";
 import { routingBudget, localJarRuntime, canImportRoute } from "../pcb-flow/router-runtime.mjs";
 import { importRoutedSession } from "../pcb-flow/import-routing.mjs";
 import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRELUDE } from "../pcb-flow/source-fingerprint.mjs";
+import { ROUTING_CLEAR_PRELUDE } from "../pcb-flow/routing-clear.mjs";
 
 const hash = text => createHash("sha256").update(text).digest("hex");
 const snippet = name => readFileSync(new URL("../pcb-flow/js/" + name, import.meta.url), "utf8");
@@ -16,7 +17,9 @@ const identity = { projectUuid: "project-a", documentUuid: "pcb-2" };
 const doc = { documentType: 3, parentProjectUuid: identity.projectUuid, uuid: identity.documentUuid };
 const ses = '(session "test" (routes (network_out)))';
 const source = '{"type":"DOCHEAD"}||{"docType":"PCB","client":"export-a","uuid":"pcb-2","updateTime":1,"version":"1","futureFlag":1}|\n' +
-  '{"type":"LINE","id":"track"}||{"x1":10,"y1":20,"x2":30,"y2":20}|\n' +
+  '{"type":"LINE","id":"track"}||{"layerId":1,"x1":10,"y1":20,"x2":30,"y2":20}|\n' +
+  '{"type":"ARC","id":"arc"}||{"layerId":2,"startX":10,"startY":20,"endX":30,"endY":20}|\n' +
+  '{"type":"VIA","id":"via"}||{"centerX":30,"centerY":20}|\n' +
   '{"type":"COMPONENT","id":"u1"}||{"x":100,"y":200,"rotation":90}|\n';
 const fingerprint = text => ({ strategy: SOURCE_FINGERPRINT_STRATEGY,
   sha256: hash(normalizePcbSource(text, identity.documentUuid)) });
@@ -24,20 +27,32 @@ function importFixture({ current = doc, currentSource = source, switchAfterRead 
   const calls = [];
   let identities = 0;
   const lineData = [{ primitiveId: "track", layer: 1, lineWidth: 6 }, { primitiveId: "outline", layer: 11, lineWidth: 10 }];
+  const arcData = [{ primitiveId: "arc", layer: 2 }, { primitiveId: "silk", layer: 3 }];
+  let viaIds = ["via"];
+  const removeRecords = ids => { currentSource = currentSource.split("\n").filter(line => !line || !ids.includes(JSON.parse(line.split("||")[0]).id)).join("\n"); };
   const r = {
     dmt_SelectControl: { getCurrentDocumentInfo: async () => (++identities > 1 && switchAfterRead) ? { ...doc, uuid: "other" } : current },
     sys_FileManager: { getDocumentSource: async () => currentSource },
-    pcb_PrimitiveLine: { getAll: async () => lineData, delete: async ids => calls.push(["delete-lines", ids]) },
-    pcb_PrimitiveArc: { getAll: async () => [{ primitiveId: "arc", layer: 2 }, { primitiveId: "silk", layer: 3 }],
-      delete: async ids => calls.push(["delete-arcs", ids]), getAllPrimitiveId: async () => ["arc", "silk"] },
-    pcb_PrimitiveVia: { getAllPrimitiveId: async () => ["via"], delete: async ids => calls.push(["delete-vias", ids]) },
+    pcb_PrimitiveLine: { getAll: async () => lineData, delete: async ids => {
+      calls.push(["delete-lines", ids]); removeRecords(ids);
+      for (let i = lineData.length - 1; i >= 0; i--) if (ids.includes(lineData[i].primitiveId)) lineData.splice(i, 1);
+      return true;
+    } },
+    pcb_PrimitiveArc: { getAll: async () => arcData, delete: async ids => {
+      calls.push(["delete-arcs", ids]); removeRecords(ids);
+      for (let i = arcData.length - 1; i >= 0; i--) if (ids.includes(arcData[i].primitiveId)) arcData.splice(i, 1);
+      return true;
+    }, getAllPrimitiveId: async () => arcData.map(p => p.primitiveId) },
+    pcb_PrimitiveVia: { getAllPrimitiveId: async () => viaIds, delete: async ids => {
+      calls.push(["delete-vias", ids]); removeRecords(ids); viaIds = viaIds.filter(id => !ids.includes(id)); return true;
+    } },
     pcb_Document: { importAutoRouteSesFile: async file => {
       calls.push(["import", await file.text()]);
       if (importedLines) lineData.splice(0, lineData.length, ...importedLines);
       return true;
     } },
   };
-  const fn = new Function("r", "File", "crypto", "TextEncoder", SOURCE_FINGERPRINT_PRELUDE + "return (" + snippet("import_ses.js") + ");")(r, File, webcrypto, TextEncoder);
+  const fn = new Function("r", "File", "crypto", "TextEncoder", ROUTING_CLEAR_PRELUDE + "return (" + snippet("import_ses.js") + ");")(r, File, webcrypto, TextEncoder);
   return { run: args => fn({ ses, expected: { ...identity, fingerprint: fingerprint(source) }, ...args }), calls };
 }
 
@@ -170,7 +185,8 @@ test("successful guarded import clears only copper and preserves board outline a
   const f = importFixture();
   const result = await f.run({});
   assert.deepEqual(f.calls, [["delete-lines", ["track"]], ["delete-arcs", ["arc"]], ["delete-vias", ["via"]], ["import", ses]]);
-  assert.deepEqual(result.cleared, { lines: 1, arcs: 1, vias: 1 });
+  assert.deepEqual(result.cleared, { lines: 1, arcs: 1, vias: 1, fills: 0, polylines: 0, pours: 0 });
+  assert.equal(result.clearVerification.residual, 0);
 });
 
 test("explicit width normalization honors differential widths and never changes outline or silk", async () => {

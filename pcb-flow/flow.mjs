@@ -21,6 +21,7 @@ import { routingBudget, localJarRuntime, mapRoutingJobs, canImportRoute } from "
 import { dsnTranslationFromOutline, isNonCentred, requireDsnTranslation } from "./board-coordinates.mjs";
 import { importRoutedSession } from "./import-routing.mjs";
 import { normalizePcbSource, SOURCE_FINGERPRINT_STRATEGY, SOURCE_FINGERPRINT_PRELUDE } from "./source-fingerprint.mjs";
+import { ROUTING_CLEAR_PRELUDE } from "./routing-clear.mjs";
 
 const FLOW_DIR = dirname(fileURLToPath(import.meta.url));
 const PY = process.env.PYTHON || "python";
@@ -144,7 +145,8 @@ const runSummary = (r) => ({ seed: r.seed, routed: r.ok, incomplete: r.incomplet
 // cdpSend(method, params) sends a raw CDP command (used for the Shift+B pour rebuild hotkey).
 export function makeFlow({ evalFn, cdpSend }) {
   async function run(name, args = {}) {
-    const prelude = ["snapshot_document.js", "import_ses.js"].includes(name) ? SOURCE_FINGERPRINT_PRELUDE : "";
+    const prelude = ["import_ses.js", "clear_routing.js", "apply_place.js"].includes(name) ? ROUTING_CLEAR_PRELUDE
+      : name === "snapshot_document.js" ? SOURCE_FINGERPRINT_PRELUDE : "";
     const src = `async () => { const r = window._EXTAPI_ROOT_; if (!r) return { __error: "no _EXTAPI_ROOT_" };
       ${prelude}
       const __fn = (${snippet(name)});
@@ -197,6 +199,19 @@ export function makeFlow({ evalFn, cdpSend }) {
     return { identity: current.identity, sha256, rawSha256: sha256, fingerprint, backup, folder };
   }
 
+
+  async function mutateRouting(dir, label, name, args, target) {
+    const configured = target || (existsSync(join(dir, "floorplan.json")) ? spec(dir).target : undefined);
+    const before = await snapshotDocument(dir, label, true, configured);
+    try {
+      const result = await run(name, { ...args, expected: { ...before.identity, fingerprint: before.fingerprint } });
+      const verification = result.clearVerification || result.verification;
+      if (verification) writeFileSync(join(before.folder, "clear-verification.json"), JSON.stringify(verification, null, 2));
+      return { ...result, backup: before.backup };
+    } catch (e) {
+      throw new Error(`${e.message} PCB source backup: ${before.backup.file}. Do not replay until the editor state is reconciled.`);
+    }
+  }
 
   // floorplan.json missing -> write a minimal default derived from the board outline (layer 11), so a fresh
   // board can be placed and routed without hand-writing one first. Returns null when the file already exists,
@@ -290,10 +305,17 @@ export function makeFlow({ evalFn, cdpSend }) {
       return Object.keys(extra).length ? { ...extra, candidates } : candidates;
     },
 
+    async clearRouting(dir, { projectUuid, documentUuid, removePours = false } = {}) {
+      const target = projectUuid || documentUuid ? { projectUuid, documentUuid }
+        : (existsSync(join(dir, "floorplan.json")) ? spec(dir).target : undefined);
+      if (!target?.projectUuid || !target?.documentUuid) throw new Error("clearRouting requires an explicit projectUuid/documentUuid or floorplan.target.");
+      return mutateRouting(dir, "clear-routing", "clear_routing.js", { removePours }, target);
+    },
+
     async applyPlacement(dir, seed) {
       const c = JSON.parse(readFileSync(w(dir, "candidates.json"), "utf-8")).find((x) => x.seed === seed);
       if (!c) throw new Error(`seed ${seed} not in candidates.json`);
-      const res = await run("apply_place.js", { place: c.place }); // also wipes tracks/vias/pours
+      const res = await mutateRouting(dir, "apply-placement", "apply_place.js", { place: c.place });
       // like applyMoves: work/board.json must describe the placement now in the editor, not the one before it
       return { ...res, board: await flow.readBoard(dir) };
     },
@@ -768,7 +790,7 @@ export function makeFlow({ evalFn, cdpSend }) {
       const missingRot = moves.filter((m) => m.rot == null && cur[m.ref] == null).map((m) => m.ref);
       if (missingRot.length) throw new Error(`rot omitted and current rotation unknown for ${missingRot.join(", ")}: pass rot or refresh board.json`);
       const place = Object.fromEntries(moves.map((m) => [m.ref, { x: m.x, y: m.y, rot: m.rot ?? cur[m.ref] }]));
-      const res = await run("apply_place.js", { place });
+      const res = await mutateRouting(dir, "apply-moves", "apply_place.js", { place });
       await flow.readBoard(dir);
       return { moved: moves.length, ...res };
     },

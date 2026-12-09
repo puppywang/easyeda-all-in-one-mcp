@@ -1703,8 +1703,15 @@ flowTool("pcb_flow_place_optimize", "Optimise placement (simulated annealing)",
   { workDir, seeds: z.number().optional(), iters: z.number().optional(), top: z.number().optional() },
   ({ workDir, ...o }) => flow.placeOptimize(workDir, o));
 
+flowTool("pcb_flow_clear_routing", "Clear routing copper on an exact PCB",
+  "Save the complete live PCB source, validate the project/PCB/design fingerprint, then remove top-level copper tracks/arcs/vias/fills/normal polylines. " +
+  "Verify no selected source copper remains and all protected source bodies are unchanged. Preserve Regions, footprint primitives, outline and silk. " +
+  "Pours stay unless removePours=true. Exact projectUuid/documentUuid may instead be supplied by floorplan.target. No automatic replay.",
+  { workDir, projectUuid: z.string().optional(), documentUuid: z.string().optional(), removePours: z.boolean().optional() },
+  ({ workDir, ...o }) => flow.clearRouting(workDir, o));
+
 flowTool("pcb_flow_apply_placement", "Apply a placement candidate",
-  "Delete all tracks/vias/pours, then move components to candidate `seed` from work/candidates.json, and re-read work/board.json " +
+  "Back up the live PCB and clear source-verified routing copper/pours, then move components to candidate `seed` from work/candidates.json, and re-read work/board.json " +
   "so it holds the new placement (returned as board).",
   { workDir, seed: z.number() }, ({ workDir, seed }) => flow.applyPlacement(workDir, seed));
 
@@ -1748,8 +1755,8 @@ flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "Returns unrouted count, vias, clearance violations; with seeds > 1 (or score=true) also the free-router quality score " +
   "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score. " +
   "Before importing, saves the full live PCB source + input DSN, checks the routing gate, and verifies the same project, PCB and unchanged content. " +
-  "Importing first deletes the existing copper tracks/arcs and all vias (the router routed the board from scratch, so its result " +
-  "replaces them; pours, outline and silkscreen stay), so calling it again re-routes instead of stacking copper. " +
+  "Importing first deletes source-verified free copper tracks/arcs/vias/fills/normal polylines and checks for residual copper and protected-record changes. " +
+  "Pour definitions, Regions, footprint primitives, outline and silkscreen stay. " +
   "imported.cleared counts what was removed. Re-run pcb_flow_stitch / pcb_flow_pours afterwards if you used them.",
   { workDir, doImport: z.boolean().optional(),
     keepExisting: z.boolean().optional().describe("true = import on top of the existing tracks/vias without deleting them (default false)"),
