@@ -558,8 +558,8 @@ server.registerTool("sch_create_net_port", { title: "Create a net port (named si
   inputSchema: { direction: z.enum(["BI", "IN", "OUT"]), net: z.string(), x: z.number(), y: z.number(), rotation: z.number().optional(), mirror: z.boolean().optional() } },
   async ({ direction, net, x, y, rotation = 0, mirror = false }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetPort", [direction, net, x, y, rotation, mirror]))));
 
-server.registerTool("sch_delete", { title: "Delete a schematic primitive", description: "Delete by primitiveId. kind: 'component' (default), 'wire', 'rectangle', or 'text'.",
-  inputSchema: { primitiveId: z.string(), kind: z.enum(["component", "wire", "rectangle", "text"]).optional() } },
+server.registerTool("sch_delete", { title: "Delete schematic primitives", description: "Delete one primitive ID or a nonempty array of IDs of the same kind in one SDK call. kind: 'component' (default, also flags/ports), 'wire', 'rectangle', or 'text'. Acts on the active schematic page. SDK true does not prove every LINE segment of an aggregated WIRE was removed; verify source LINE IDs. After an uncertain outcome, read back the remaining IDs before another deletion.",
+  inputSchema: { primitiveId: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]), kind: z.enum(["component", "wire", "rectangle", "text"]).optional() } },
   async ({ primitiveId, kind }) => {
     const ns = kind === "wire" ? "sch_PrimitiveWire" : kind === "rectangle" ? "sch_PrimitiveRectangle" : kind === "text" ? "sch_PrimitiveText" : "sch_PrimitiveComponent";
     return text(unwrap(await edaCall(ns, "delete", [primitiveId])));
