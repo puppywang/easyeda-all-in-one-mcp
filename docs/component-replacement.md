@@ -22,6 +22,16 @@ symbol / footprint 支持 {uuid, libraryUuid}；只用 name 会根据优先库�
 
 本 MCP 的 read-merge-write 会携带未显式指定的 BOM/uniqueId 字段，适合保持当前器件属性。真正换型号时，不能依赖旧 BOM 字段自动携带，应显式使用新器件的 manufacturer/manufacturerId/supplier/supplierId/name，并在操作后读回。
 
+## 创建后的旋转归一化
+
+USB Hub 现场 SDK 中，create(..., rotation=90, mirror=false) 后 getAll 读回 rotation=270，原来上下两脚的位置也随之反向；随后 modify({rotation:90}) 才得到真实 90。不能把 create 的传入角度直接作为结果回报。
+
+sch_place_component 现在创建后重新 get()，显式 modify({x,y,rotation,mirror,...新器件身份/BOM字段})，再 get() 验证真实位姿、位号、uniqueId、BOM 和库对象引用。返回实际 rotation / mirror 及 poseVerified=true；不再只返回请求坐标。mirror 为新增可选入参，默认 false。
+
+归一化或读回失败时，错误包含已创建的 primitiveId，不会自动再创建或删除。尤其是 modify 超时，第一遍写入可能已经完成，应检查该 primitive 后继续。
+
+对应回归用模拟 SDK 重现 create 90→270、create 270→90、modify 返回旧对象、遗漏 BOM 字段会重置，以及修改后超时。工具只在 fresh get 的实际状态通过后报告 poseVerified。
+
 ## 使用通用旧符号保持既有导线
 
 可验证的流程：

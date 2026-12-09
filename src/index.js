@@ -14,6 +14,7 @@ import { makeFlow } from "../pcb-flow/flow.mjs";
 import { sharedEditor } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
 import { makeSchematicUpdater } from "./schematic-update.mjs";
+import { placeSchematicComponent } from "./schematic-place.mjs";
 const sharedTab = process.env.EASYEDA_CHROME_TABS_MCP ? sharedEditor(process.env.EASYEDA_CHROME_TABS_MCP) : null;
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -480,17 +481,15 @@ server.registerTool("lib_search", { title: "Search device library", description:
 // Schematic: components
 server.registerTool(
   "sch_place_component",
-  { title: "Place a component on the schematic", description: "Resolve device by LCSC id, place at (x,y), set designator. For multi-part symbols pass subPartName (e.g. 'FT4232HL-Reel.4'). Returns {primitiveId, designator}.",
-    inputSchema: { lcsc: z.string(), x: z.number(), y: z.number(), designator: z.string().optional(), subPartName: z.string().optional(), rotation: z.number().optional() } },
-  async ({ lcsc, x, y, designator, subPartName, rotation }) => {
-    const src = `async () => { const r=window._EXTAPI_ROOT_; try {
-      const dev=(await r.lib_Device.getByLcscIds([${JSON.stringify(lcsc)}]))[0];
-      if(!dev) return {__error:"LCSC not resolved: ${lcsc}"};
-      const c=await r.sch_PrimitiveComponent.create(dev, ${x}, ${y}, ${subPartName?JSON.stringify(subPartName):"undefined"}, ${rotation||0}, false, true, true);
-      if(!c||!c.primitiveId) return {__error:"create returned "+JSON.stringify(c)};
-      ${designator?`await r.sch_PrimitiveComponent.modify(c.primitiveId,{designator:${JSON.stringify(designator)}});`:""}
-      return {__ok:true,result:{primitiveId:c.primitiveId, designator:${designator?JSON.stringify(designator):"c.designator"}, x:${x}, y:${y}}};
-    } catch(e){ return {__error:e.name+": "+e.message}; } }`;
+  { title: "Place a component on the schematic",
+    description: "Resolve an LCSC device, create it, then explicitly normalize x/y/rotation/mirror with modify and verify a fresh get. " +
+      "This compensates for SDK builds whose create and modify rotation directions differ, while preserving the new device BOM/uniqueId. " +
+      "For multi-part symbols pass subPartName. Returns actual pose, device/footprint refs, BOM fields and poseVerified.",
+    inputSchema: { lcsc: z.string(), x: z.number(), y: z.number(), designator: z.string().optional(),
+      subPartName: z.string().optional(), rotation: z.number().optional(), mirror: z.boolean().optional() } },
+  async args => {
+    const src = 'async () => { const r=window._EXTAPI_ROOT_; try { return { __ok: true, result: await (' +
+      placeSchematicComponent.toString() + ')(r, ' + JSON.stringify(args) + ') }; } catch(e) { return { __error: e.name + ": " + e.message }; } }';
     return text(unwrap(await cdpEval(src)));
   }
 );
