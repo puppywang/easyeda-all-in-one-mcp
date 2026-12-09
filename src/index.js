@@ -1446,7 +1446,7 @@ server.registerTool("inventory_search", {
 
 server.registerTool("inventory_sync", {
   title: "Sync LCSC order history into owned-parts inventory",
-  description: "Runs inventory/sync_orders.py (or --reprocess) to refresh inventory.json and boxes.json, clears the MCP cache, and returns the updated inventory counts.",
+  description: "Legacy static-cookie synchronizer using cookies.json; reprocessOnly rebuilds the saved order archive offline. This does not refresh browser login. For a signed-in shared Chrome session, use inventory/capture_from_chrome.mjs followed by inventory_import_snapshot. Legacy synchronization clears the MCP cache and returns inventory counts.",
   inputSchema: { reprocessOnly: z.boolean().optional() },
 }, async ({ reprocessOnly } = {}) => {
   const py = process.env.PYTHON || "python";
@@ -1463,6 +1463,37 @@ server.registerTool("inventory_sync", {
   const out = ((p.stdout || "") + "\n" + (p.stderr || "")).trim();
   const tail = out.split(/\r?\n/).slice(-8).join("\n");
   return text({ ok: p.status === 0, exitCode: p.status, uniqueKinds: vals.length, totalPcs, stdoutTail: tail, error: inv.__error || undefined });
+});
+
+server.registerTool("inventory_import_snapshot", {
+  title: "Validate or publish a complete browser-collected LCSC inventory snapshot",
+  description: "Pure local-data import; does not connect a browser or read cookies. Default mode=validate checks complete pagination, a stable first-page bookend and retention of prior active orders. Publish requires expectedInventorySha256 from validation and an explicit LCSC_INVENTORY path, stages all outputs, backs up existing files, and publishes inventory.json after its companions. Use inventory/capture_from_chrome.mjs on an explicitly shared signed-in shop tab to collect the input.",
+  inputSchema: {
+    snapshotPath: z.string().min(1),
+    mode: z.enum(["validate", "publish"]).optional(),
+    expectedInventorySha256: z.string().regex(/^(?:[a-f0-9]{64}|absent)$/).optional(),
+  },
+}, async ({ snapshotPath, mode = "validate", expectedInventorySha256 }) => {
+  if (mode === "publish" && (!process.env.LCSC_INVENTORY || INVENTORY_PATH === SAMPLE_INV_JSON)) {
+    return { ...text({ ok: false, error: { code: "PRIVATE_INVENTORY_PATH_REQUIRED",
+      message: "Set LCSC_INVENTORY to the intended private inventory file before publishing." } }), isError: true };
+  }
+  const args = [join(REPO_ROOT, "inventory", "import_snapshot.py"), "--snapshot", snapshotPath,
+    "--inventory", INVENTORY_PATH, "--mode", mode,
+    ...(expectedInventorySha256 ? ["--expected-sha256", expectedInventorySha256] : [])];
+  const result = spawnSync(process.env.PYTHON || "python", args, {
+    encoding: "utf-8", timeout: 30000, maxBuffer: 1024 * 1024, windowsHide: true,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  let report;
+  try { report = JSON.parse((result.stdout || "").trim()); }
+  catch {
+    report = { ok: false, error: { code: "IMPORT_PROCESS_FAILED",
+      message: "Local import did not return a completed result. Inspect the import lock and backups before retrying a publish." } };
+  }
+  if (result.status !== 0) report.ok = false;
+  if (report.ok && mode === "publish") _invCache = { mtime: 0, data: null };
+  return { ...text(report), ...(report.ok ? {} : { isError: true }) };
 });
 
 server.registerTool("pcb_setup_board", {

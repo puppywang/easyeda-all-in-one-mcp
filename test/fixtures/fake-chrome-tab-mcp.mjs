@@ -21,8 +21,8 @@ const tool = (name, shape, fn) => server.registerTool(name, { inputSchema: shape
 });
 
 tool("list_profiles", {}, () => ok({ profiles: [{ profile_id: "p1" }] }));
-tool("list_tabs", { profile_id: z.string() }, () => ok({ tabs: [{ tab_id: 7, url: "https://pro.lceda.cn/editor#id=x" }] }));
-tool("attach_tab", { profile_id: z.string(), tab_id: z.number(), ttl_seconds: z.number() },
+tool("list_tabs", { profile_id: z.string() }, (_, s) => ok({ tabs: s.tabs || [{ tab_id: 7, url: "https://pro.lceda.cn/editor#id=x" }] }));
+tool("attach_tab", { profile_id: z.string(), tab_id: z.number(), ttl_seconds: z.number(), network: z.boolean().optional() },
   () => ok({ session_id: `s${process.pid}-${++attaches}` }));
 tool("detach_tab", { session_id: z.string() }, () => ok({ detached: true }));
 tool("send_cdp", { session_id: z.string(), method: z.string(), params: z.any(), timeout_ms: z.number() }, async (a, s) => {

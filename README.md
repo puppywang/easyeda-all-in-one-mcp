@@ -25,7 +25,7 @@
 
 针对原生接口与传统桥接方案在实际画板中的痛点做了工程化加固：
 1. **双通道零插件直连**：支持 `--remote-debugging-port=9222` CDP 与无调试端口的 `chrome-tabs` 共享标签页直连网页主世界 `eda.*` API，免除 8787 WS 单端口抢占问题。连接目标页后先启用 CDP `Emulation.setFocusEmulationEnabled`，让隐藏标签页的 SDK 回调正常推进；不会调用 `Page.bringToFront` 或移动用户标签页。关闭、续租或异常断开时先关闭焦点模拟，再断开连接；若启用失败，尚未发送 SDK 请求。
-2. **个人库存协同选型**：直连立创订单同步器（`inventory_sync` / `inventory_search` / `inventory_check_bom`），内置电子参数单位归一化（如 `22R ↔ 22Ω`、`4.7k ↔ 4.7kΩ`、`100nF ↔ 0.1uF`），优先复用手头已有元器件与标注 `SO` 发货盒号。
+2. **个人库存协同选型**：`inventory_search` / `inventory_check_bom` 支持电子参数单位归一化（如 `22R ↔ 22Ω`、`4.7k ↔ 4.7kΩ`、`100nF ↔ 0.1uF`），优先复用手头已有元器件与标注 `SO` 发货盒号。新增受限 Chrome 页内订单 collector 与 `inventory_import_snapshot` 纯数据验证/发布层：复用共享页登录态、不导出 Cookie，拒绝缺页或重复订单，备份后发布；真实商城 CORS/登录兼容性待最终实测。旧 `inventory_sync` 静态 Cookie 路径保留兼容。流程见 [库存模块说明](inventory/README.md)。
 3. **原理图防坑与批处理**：
    - `lib_inspect_pinout`：在线解包 `.elibu` 符号 ZIP 并通过二极管三角形图元方向自动识别阴/阳极脚位，符号里没有三角形时按引脚名（`+`/`-`、`A`/`K`、`Anode`/`Cathode`）判定，`diodeHint.source` 注明依据；
    - `sch_wire_batch`、`sch_connect_pins` & `sch_draw_section`：支持正交点对点直连、共享电源/地轨（双遍同网去重 + T 型交汇拆分）、显式 `rotation`/`mirror` 与朝左 `NetPort` 自动 `180°` 正字排布、`showWireNet` 控制、步长为 `4` 的合并导线包围盒防重影/邻脚碰撞预检，兼顾“零短路”与“人类可读的模块化图纸”；
@@ -102,7 +102,7 @@ npm install
 | **工程与底层反射** | `project_info`, `project_create`, `open_document`, `eda_call`, `eda_list_api` | 新建/查询工程、切换文档、覆盖 ~700+ 原生 `eda.*` API |
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_connect_pins`, `sch_draw_section`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参、分区框架绘制、共享母线与正交直连、全线段防碰撞批量连线、图元重构网表、结构化 DRC、无头转 PCB |
-| **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、一键同步订单 |
+| **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_import_snapshot`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、完整快照验证与发布、旧订单同步 |
 | **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_drc_gate`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_optimize`, `pcb_flow_verify_moves`, `pcb_flow_accept_rules`, `pcb_flow_apply_moves`, `pcb_export_fab`, `pcb_order_jlc` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）与布局优化（搜索后用 Freerouting 多种子实测验证）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL/iBOM 分块导出、**一键直通嘉立创打板/SMT/立创商城配单** |
 
 ---
