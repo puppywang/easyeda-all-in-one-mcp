@@ -3,7 +3,11 @@
 Inputs : work/labels.json (js/silk_measure.js, all labels already at rotation 0),
          work/board_now.json (js/read_board.js), a raw EasyEDA DSN (exact pad shapes).
 Output : work/silk_plan.json  -> consumed by js/silk_apply.js
-Anchor convention (alignMode 3): (x, y) is the text box's lower-left corner.
+Anchor convention (alignMode 3): (x, y) is the text box's lower-left corner; a mirrored bottom-silk designator is
+anchored at its lower-right corner instead.
+Coordinates: DSN pin positions are mapped to editor coordinates with floorplan dsn_offset_x/y (editor = DSN - offset)
+when given, else by putting the DSN boundary centre on board_center_x/y (0, 0 by default: the legacy centred board).
+The board edge test uses the DSN boundary polygon itself, so rounded or chamfered outlines are respected.
 """
 import json, re, sys
 
@@ -12,7 +16,50 @@ import json, re, sys
 HALF, EDGE, GAP = 600, 12, 8
 
 
-def pad_boxes(dsn_path):
+def board_frame(t, spec):
+    """Return (tx, ty, outline): editor = DSN + (tx, ty); outline is the boundary polygon in editor coordinates."""
+    bm = re.search(r"\(boundary\s*\(path\s+\S+\s+[\d.]+\s+([^)]+)\)", t)
+    nums = [float(v) for v in bm.group(1).split()] if bm else []
+    pts = list(zip(nums[0::2], nums[1::2]))
+    ox = (min(nums[0::2]) + max(nums[0::2])) / 2.0 if pts else HALF
+    oy = (min(nums[1::2]) + max(nums[1::2])) / 2.0 if pts else HALF
+    offx, offy = spec.get("dsn_offset_x"), spec.get("dsn_offset_y")
+    if isinstance(offx, (int, float)) and isinstance(offy, (int, float)):
+        tx, ty = -float(offx), -float(offy)
+    else:
+        tx, ty = spec.get("board_center_x", 0.0) - ox, spec.get("board_center_y", 0.0) - oy
+    outline = [(x + tx, y + ty) for x, y in pts]
+    if len(outline) > 1 and outline[0] == outline[-1]:
+        outline.pop()
+    return tx, ty, (outline if len(outline) >= 3 else None)
+
+
+def inside_outline(box, poly, edge):
+    """box (x0, y0, x1, y1) lies inside the closed polygon with at least `edge` clearance to every outline segment."""
+    def seg_dist(px, py, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        L = dx * dx + dy * dy
+        u = 0.0 if L == 0 else max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / L))
+        return ((px - a[0] - u * dx) ** 2 + (py - a[1] - u * dy) ** 2) ** 0.5
+
+    def contains(px, py):
+        c = False
+        for i in range(len(poly)):
+            (x1, y1), (x2, y2) = poly[i - 1], poly[i]
+            if (y1 > py) != (y2 > py) and px < x1 + (py - y1) * (x2 - x1) / (y2 - y1):
+                c = not c
+        return c
+
+    corners = ((box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3]))
+    if not all(contains(x, y) for x, y in corners):
+        return False
+    if any(min(seg_dist(x, y, poly[i - 1], poly[i]) for i in range(len(poly))) < edge for x, y in corners):
+        return False
+    # a concave outline vertex inside the (grown) box would cut it
+    return not any(box[0] - edge < x < box[2] + edge and box[1] - edge < y < box[3] + edge for x, y in poly)
+
+
+def pad_boxes(dsn_path, tx=None, ty=None):
     t = open(dsn_path, encoding="utf-8").read()
     stacks = {}
     for m in re.finditer(r"\(padstack (\S+)\s*((?:\(shape\([^\n]*\)\)\s*)+)\)", t):
@@ -28,17 +75,12 @@ def pad_boxes(dsn_path):
                 pts = nums[1:]
                 xs += pts[0::2]; ys += pts[1::2]
         stacks[m.group(1)] = (min(xs), min(ys), max(xs), max(ys), layers)
-    bm = re.search(r"\(boundary\s*\(path\s+\S+\s+[\d.]+\s+([^)]+)\)", t)
-    if bm:
-        nums = [float(v) for v in bm.group(1).split()]
-        ox = (min(nums[0::2]) + max(nums[0::2])) / 2.0
-        oy = (min(nums[1::2]) + max(nums[1::2])) / 2.0
-    else:
-        ox, oy = HALF, HALF
+    if tx is None:
+        tx, ty, _ = board_frame(t, {})
     boxes = []
     for m in re.finditer(r"\(pin (\S+) \S+ ([-\d.]+) ([-\d.]+)\)", t):
         x0, y0, x1, y1, layers = stacks[m.group(1)]
-        px, py = float(m.group(2)) - ox, float(m.group(3)) - oy
+        px, py = float(m.group(2)) + tx, float(m.group(3)) + ty
         boxes.append(((px + x0, py + y0, px + x1, py + y1), layers))
     return boxes
 
@@ -58,10 +100,19 @@ def main(labels_path, board_path, dsn_path, out_path, spec_path=None):
     pin_conn = spec.get("silk", {}).get("pin_label_connector")
     labels = json.load(open(labels_path, encoding="utf-8"))["labels"]
     comps = {c["id"]: c for c in json.load(open(board_path, encoding="utf-8"))["comps"]}
-    pads = pad_boxes(dsn_path)
+    tx, ty, outline = board_frame(open(dsn_path, encoding="utf-8").read(), spec)
+    cx0, cy0 = spec.get("board_center_x", 0.0), spec.get("board_center_y", 0.0)
+    if outline:  # the real board extent, not the floorplan's nominal one
+        bx0, by0 = min(p[0] for p in outline), min(p[1] for p in outline)
+        bx1, by1 = max(p[0] for p in outline), max(p[1] for p in outline)
+    else:
+        bx0, by0, bx1, by1 = cx0 - hx, cy0 - hy, cx0 + hx, cy0 + hy
+    pads = pad_boxes(dsn_path, tx, ty)
     top_pads = [b for b, L in pads if "TopLayer" in L]
     bot_pads = [b for b, L in pads if "BottomLayer" in L]
     bodies = {cid: (c["bbox"]["minX"], c["bbox"]["minY"], c["bbox"]["maxX"], c["bbox"]["maxY"]) for cid, c in comps.items()}
+    # silk layer of each part's own side: a bottom part's designator lives on bottom silk (4) over bottom pads/bodies
+    side = {cid: (4 if str(c.get("layer")) in ("2", "BOTTOM") else 3) for cid, c in comps.items()}
     by_des = {c["des"]: c for c in comps.values()}
     placed = {3: [], 4: []}
     plan = []
@@ -71,13 +122,15 @@ def main(labels_path, board_path, dsn_path, out_path, spec_path=None):
         return b["maxX"] - b["minX"], b["maxY"] - b["minY"]
 
     def free(box, layer, owner=None, allow_body=False):
-        if box[0] < -hx + EDGE or box[2] > hx - EDGE or box[1] < -hy + EDGE or box[3] > hy - EDGE:
+        if box[0] < bx0 + EDGE or box[2] > bx1 - EDGE or box[1] < by0 + EDGE or box[3] > by1 - EDGE:
+            return None
+        if outline and not inside_outline(box, outline, EDGE):
             return None
         if any(hit(box, p) for p in (top_pads if layer == 3 else bot_pads)):
             return None
         if any(hit(box, q, 4) for q in placed[layer]):
             return None
-        body = sum(area(box, b) for cid, b in bodies.items() if cid != owner) if layer == 3 else 0
+        body = sum(area(box, b) for cid, b in bodies.items() if cid != owner and side[cid] == layer)
         if body and not allow_body:
             return None
         return body
@@ -91,12 +144,16 @@ def main(labels_path, board_path, dsn_path, out_path, spec_path=None):
                 if "b" in sides: yield (cx - w / 2 + s, y0 - d - h)  # below
                 if "r" in sides: yield (x1 + d, cy - h / 2 + s)      # right
                 if "l" in sides: yield (x0 - d - w, cy - h / 2 + s)  # left
+        if "n" in sides:  # near-grid fallback: any free spot within 250 mil (still nearest-first by score)
+            for gx in range(-250, 251, 10):
+                for gy in range(-250, 251, 10):
+                    yield (cx + gx - w / 2, cy + gy - h / 2)
         if "g" in sides:  # whole-board scan, for a free label that has nowhere to go near its old spot
             step = 20
-            ys = int(hy - EDGE - h)
-            while ys >= -hy + EDGE:
-                xs = -hx + EDGE
-                while xs + w <= hx - EDGE:
+            ys = int(by1 - EDGE - h)
+            while ys >= by0 + EDGE:
+                xs = bx0 + EDGE
+                while xs + w <= bx1 - EDGE:
                     yield (xs, ys)
                     xs += step
                 ys -= step
@@ -118,8 +175,11 @@ def main(labels_path, board_path, dsn_path, out_path, spec_path=None):
             if best:
                 _, layer, ax, ay, box = best
                 placed[layer].append(box)
-                # measured: a mirrored bottom-silk string still extends +x from its anchor, so no shift needed
-                return dict(kind=l["kind"], id=l["id"], text=l["text"], layer=layer, x=round(ax, 1), y=round(ay, 1), mirror=layer == 4, overBody=round(best[0], 1))
+                # measured: a mirrored bottom-silk string still extends +x from its anchor, but a bottom-silk
+                # designator (attr) is anchored at its lower-RIGHT corner (anchor x == bbox maxX)
+                anchor_x = ax + w if (l["kind"] == "attr" and layer == 4) else ax
+                return dict(kind=l["kind"], id=l["id"], text=l["text"], layer=layer, x=round(anchor_x, 1), y=round(ay, 1),
+                            mirror=layer == 4, overBody=round(best[0], 1), box=[round(v, 1) for v in box])
         return dict(kind=l["kind"], id=l["id"], text=l["text"], failed=True)
 
     # connector pin labels first (free strings whose text equals a pin's net, e.g. TX/VCC on a header),
@@ -151,7 +211,11 @@ def main(labels_path, board_path, dsn_path, out_path, spec_path=None):
     for l in attrs:
         # a pin-labelled connector's own designator goes above/below it, never in between its pin labels
         sides = "ab" if h1 and l["owner"] == h1["id"] else "abrl"
-        plan.append(place(l, bodies[l["owner"]], l["owner"], sides=sides))
+        own = (side.get(l["owner"], 3),)
+        r_ = place(l, bodies[l["owner"]], l["owner"], layers=own, sides=sides)
+        if r_.get("failed"):
+            r_ = place(l, bodies[l["owner"]], l["owner"], layers=own, sides="n")
+        plan.append(r_)
     for l in moved:
         b = l["bb"]
         plan.append(place(l, (b["minX"], b["minY"], b["maxX"], b["maxY"]), None, layers=(l.get("layer", 3),), sides="abrlg"))
