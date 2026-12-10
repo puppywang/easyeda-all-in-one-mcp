@@ -1,6 +1,7 @@
 """Inject design constraints into an EasyEDA-exported Specctra DSN before autorouting.
 
-- drops any existing (wiring ...) so the router starts clean
+- drops any existing (wiring ...) so the router starts clean, then adds floorplan.json "prewires"
+  (fixed pre-route copper in editor coordinates, see prewire_block)
 - rewrites per-net class width/clearance from floorplan.json "net_rules"
 - enforces explicit net_rules[net].layers through class circuit use_layer; absent layer rules are unchanged
 - applies floorplan.json "diff_pairs" width_mil / gap_mil (see pair_widths, apply_diff_pairs)
@@ -348,6 +349,65 @@ def grow_polygon(coords, delta, steps=16):
     return " ".join(out)
 
 
+def _num(v):
+    return f"{round(float(v), 4):g}"
+
+
+def prewire_block(t, spec):
+    """Build a (wiring ...) block from floorplan.json "prewires" (editor coordinates, mil).
+
+    {"type": "protect", "wires": [{"net", "layer", "width", "points": [[x, y], ...]}],
+     "vias": [{"net", "at": [x, y], "padstack": "via0"}]}
+    "protect" keeps the copper fixed for the autorouter and writes it back to the session, so a normal
+    import replaces the board copper with pre-route + routed copper together. Nets, layers and padstacks
+    must already exist in the DSN; anything else is rejected instead of silently dropped.
+    """
+    pre = spec.get("prewires")
+    if not pre:
+        return "", 0, 0
+    kind = pre.get("type", "protect")
+    if kind not in ("protect", "fix"):
+        raise ValueError(f"prewires.type must be protect or fix, not {kind!r}")
+    dx, dy = dsn_offset(spec)
+    # net name -> the token exactly as the DSN network spells it (quoted or not)
+    nets = {}
+    for raw in re.findall(r"\(net\s+(\"[^\"]+\"|'[^']+'|[^\s()]+)\s*\(pins", t):
+        nets.setdefault(raw.strip("\"'"), raw)
+    layers = set(re.findall(r"\(layer\s+(\S+)\s*\(type\s+\w+\)", t))
+    padstacks = set(re.findall(r"\(padstack\s+(\S+)", t))
+
+    def net_ref(net):
+        if net not in nets:
+            raise ValueError(f"prewire net {net!r} is not in the DSN network")
+        return nets[net]
+
+    def pt(p):
+        x, y = float(p[0]), float(p[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("prewire coordinates must be finite")
+        return f"{_num(x + dx)} {_num(y + dy)}"
+
+    lines = []
+    for w in pre.get("wires", []):
+        if w["layer"] not in layers:
+            raise ValueError(f"prewire layer {w['layer']!r} is not a DSN layer")
+        width = float(w["width"])
+        if not (width > 0 and math.isfinite(width)):
+            raise ValueError("prewire width must be positive")
+        pts = w["points"]
+        if len(pts) < 2:
+            raise ValueError("a prewire needs at least two points")
+        coords = " ".join(pt(p) for p in pts)
+        lines.append(f"    (wire (path {w['layer']} {_num(width)} {coords})\n      (net {net_ref(w['net'])})\n      (type {kind})\n    )")
+    for v in pre.get("vias", []):
+        ps = v.get("padstack", "via0")
+        if ps not in padstacks:
+            raise ValueError(f"prewire via padstack {ps!r} is not in the DSN library")
+        lines.append(f"    (via {ps} {pt(v['at'])}\n      (net {net_ref(v['net'])})\n      (type {kind})\n    )")
+    nw, nv = len(pre.get("wires", [])), len(pre.get("vias", []))
+    return "  (wiring\n" + "\n".join(lines) + "\n  )\n", nw, nv
+
+
 def main(src, dst, spec_path, planes=None):
     spec = json.load(open(spec_path, encoding="utf-8"))
     if planes:  # caller override, e.g. "off" for routers that cannot connect to planes
@@ -437,6 +497,11 @@ def main(src, dst, spec_path, planes=None):
     t, constrained_layers = apply_net_layers(t, spec)
     if constrained_layers:
         print(f"net routing layers: {', '.join(constrained_layers)}")
+    wiring, nw, nv = prewire_block(t, spec)
+    if wiring:
+        end = t.rstrip().rfind(")")
+        t = t[:end] + wiring + t[end:]
+        print(f"prewires: {nw} wires, {nv} vias ({spec['prewires'].get('type', 'protect')})")
     open(dst, "w", encoding="utf-8", newline="\n").write(t)
 
 
