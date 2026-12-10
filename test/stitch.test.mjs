@@ -61,6 +61,30 @@ test("shifted board uses actual outline, GND pad1, 10mil stub and two inner plan
   assert.equal(p.operations[0].via.x, 965); assert.equal(p.rules.holeDiameter, 8);
   assert.equal(p.geometry.sourceOutlineId, "outline"); assert.ok(p.operations[0].lines[0].startX > 995);
 });
+test("an outline drawn as a closed NORMAL polyline on layer 11 (pcb_setup_board style) is the board outline", () => {
+  // chamfered like pcb_setup_board's cornerRadiusMm outline; the editor types it NORMAL, not BOARD_OUTLINE
+  const chamfered = [810, -1400, "L", 1390, -1400, 1400, -1390, 1400, -810, 1390, -800, 810, -800, 800, -810, 800, -1390, 810, -1400];
+  const f = fixture(), outline = f.records.find(r => r.id === "outline");
+  Object.assign(outline.body, { polyType: "NORMAL", path: chamfered }); f.refresh();
+  const p = makeStitchPlan(f.snapshot, f.spec);
+  assert.equal(p.pass, true); assert.equal(p.geometry.sourceOutlineId, "outline");
+  // a typed BOARD_OUTLINE still wins over an extra closed layer-11 polyline
+  const g = fixture();
+  g.records.push({ type: "POLY", id: "outline-2", body: { layerId: 11, width: 8, polyType: "NORMAL", path: chamfered } }); g.refresh();
+  assert.equal(makeStitchPlan(g.snapshot, g.spec).geometry.sourceOutlineId, "outline");
+  // ambiguous or open layer-11 polylines are refused
+  const h = fixture();
+  Object.assign(h.records.find(r => r.id === "outline").body, { polyType: "NORMAL", path: chamfered });
+  h.records.push({ type: "POLY", id: "outline-2", body: { layerId: 11, width: 8, polyType: "NORMAL", path: chamfered } }); h.refresh();
+  assert.throws(() => buildStitchScene(h.snapshot), /closed board outline/);
+  const k = fixture();
+  Object.assign(k.records.find(r => r.id === "outline").body, { polyType: "NORMAL", path: chamfered.slice(0, -2) }); k.refresh();
+  assert.throws(() => buildStitchScene(k.snapshot), /closed board outline/);
+  // a NORMAL polyline on another non-copper layer is not an outline
+  const m = fixture();
+  Object.assign(m.records.find(r => r.id === "outline").body, { polyType: "NORMAL", layerId: 3, path: chamfered }); m.refresh();
+  assert.throws(() => buildStitchScene(m.snapshot), /closed board outline/);
+});
 test("wrong pad net, mismatched centre and stale footprint coordinates cannot create a plan", () => {
   const a = fixture(); a.spec.stitch.targets[0].pad = "2";
   assert.throws(() => makeStitchPlan(a.snapshot, a.spec), /current net/);

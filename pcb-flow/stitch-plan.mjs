@@ -45,9 +45,8 @@ function sourcePad(rec) {
 export function buildStitchScene(snapshot) {
   const records = parsePcbSourceRecords(snapshot.source, snapshot.identity.documentUuid);
   const obstacles = [], pads = [], vias = [], bodySources = [], transformChecks = [];
-  const outlines = [...records.values()].filter(r => r.type === "POLY" && r.body.polyType === "BOARD_OUTLINE");
-  if (outlines.length !== 1) throw new Error("Stitching requires one explicitly supported closed board outline.");
-  const outline = polygon(pathRings(outlines[0].body.path));
+  const outlineRecord = boardOutlineRecord(records);
+  const outline = polygon(pathRings(outlineRecord.body.path));
   const add = (shape, kind, id, net = "", layers = "all", owner = null, extra = {}) =>
     obstacles.push({ shape, kind, id, net, layers, owner, uncertainty: owner ? 0.25 : 0, ...extra });
   const addPad = (p, c = null) => {
@@ -156,7 +155,7 @@ export function buildStitchScene(snapshot) {
   const ids = new Set((snapshot.components || []).map(c => (c.raw || c).primitiveId));
   for (const rec of records.values()) if (rec.type === "COMPONENT" && !ids.has(rec.id))
     throw new Error("Actual component/pad snapshot is incomplete.");
-  return { records, outline, obstacles, pads, vias, filled, transformChecks };
+  return { records, outline, outlineId: outlineRecord.id, obstacles, pads, vias, filled, transformChecks };
 }
 function configFor(spec) {
   const s = spec.stitch;
@@ -350,5 +349,25 @@ export function makeStitchPlan(snapshot, spec) {
       footprintTransforms: scene.transformChecks } };
 }
 function outlinesId(scene) {
-  return [...scene.records.values()].find(r => r.type === "POLY" && r.body.polyType === "BOARD_OUTLINE").id;
+  return scene.outlineId;
+}
+// The board outline: a POLY typed BOARD_OUTLINE, or else (outlines drawn through pcb_PrimitivePolyline.create on the
+// Board Outline layer 11, as pcb_setup_board does, are typed NORMAL) exactly one closed polyline on layer 11.
+// Anything else stays ambiguous and is refused.
+export function boardOutlineRecord(records) {
+  const polys = [...records.values()].filter(r => r.type === "POLY");
+  const typed = polys.filter(r => r.body.polyType === "BOARD_OUTLINE");
+  if (typed.length === 1) return typed[0];
+  if (typed.length > 1) throw new Error("Stitching requires one explicitly supported closed board outline.");
+  const closed = r => {
+    const p = r.body.path;
+    if (Array.isArray(p) && (p[0] === "R" || p[0] === "CIRCLE")) return true;
+    if (!Array.isArray(p) || p.length < 2 || Array.isArray(p[0]) || typeof p[0] !== "number") return false;
+    const nums = p.filter(v => typeof v === "number");
+    return nums.length >= 4 && Math.abs(nums[0] - nums.at(-2)) < 1e-6 && Math.abs(nums[1] - nums.at(-1)) < 1e-6;
+  };
+  const layer11 = polys.filter(r => r.body.polyType === "NORMAL" && r.body.layerId === 11);
+  if (layer11.length !== 1 || !closed(layer11[0]))
+    throw new Error("Stitching requires one explicitly supported closed board outline.");
+  return layer11[0];
 }
