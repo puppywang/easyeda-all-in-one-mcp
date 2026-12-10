@@ -22,8 +22,6 @@
   3) python sync_orders.py --reprocess  # 不抓取,仅用 orders_raw.json 重建产出(改输出格式时用)
 """
 import json, os, sys, time, html, logging, argparse
-import requests
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 BASE = "https://order-api.szlcsc.com/member/order/list"
@@ -54,6 +52,7 @@ def load_cookies(path=None):
 
 def fetch_all_orders(cookies):
     """分页拉取全部订单(含内联 BOM),返回精简后的 order 列表。"""
+    import requests  # The pure snapshot importer uses only the standard-library builders below.
     sess = requests.Session()
     sess.headers.update(HEADERS)
     sess.cookies.update(cookies)

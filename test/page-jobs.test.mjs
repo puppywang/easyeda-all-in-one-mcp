@@ -113,6 +113,18 @@ test("a job pending for more than 10 minutes is treated as lost and started agai
   assert.equal(calls, 2);
 });
 
+test("an old pending import is joined and never restarted on age alone", async () => {
+  let calls = 0;
+  const page = fakePage({ pcb_Document: { importChanges: () => { calls++; return new Promise(() => {}); } } });
+  const jobs = makePageJobs(page.evalFn);
+  await jobs.startPageJob("import:project:pcb", "(r) => r.pcb_Document.importChanges()");
+  page.window.__mcpJobs["import:project:pcb"].t0 -= 11 * 60 * 1000;
+  assert.equal(await jobs.pageJobPending("import:project:pcb"), true);
+  const again = await jobs.startPageJob("import:project:pcb", "(r) => r.pcb_Document.importChanges()");
+  assert.equal(again.joined, true);
+  assert.equal(calls, 1);
+});
+
 test("the step runs on every poll and can confirm a modal while the job is pending", async () => {
   let clicked = 0;
   const btn = { offsetParent: {}, innerText: "应用修改", click: () => { clicked++; } };

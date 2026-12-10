@@ -21,14 +21,23 @@ const tool = (name, shape, fn) => server.registerTool(name, { inputSchema: shape
 });
 
 tool("list_profiles", {}, () => ok({ profiles: [{ profile_id: "p1" }] }));
-tool("list_tabs", { profile_id: z.string() }, () => ok({ tabs: [{ tab_id: 7, url: "https://pro.lceda.cn/editor#id=x" }] }));
-tool("attach_tab", { profile_id: z.string(), tab_id: z.number(), ttl_seconds: z.number() },
+tool("list_tabs", { profile_id: z.string() }, (_, s) => ok({ tabs: s.tabs || [{ tab_id: 7, url: "https://pro.lceda.cn/editor#id=x" }] }));
+tool("attach_tab", { profile_id: z.string(), tab_id: z.number(), ttl_seconds: z.number(), network: z.boolean().optional() },
   () => ok({ session_id: `s${process.pid}-${++attaches}` }));
 tool("detach_tab", { session_id: z.string() }, () => ok({ detached: true }));
-tool("send_cdp", { session_id: z.string(), method: z.string(), params: z.any(), timeout_ms: z.number() }, (a, s) => {
-  const next = s.sendResults.shift() ?? "ok";
+tool("send_cdp", { session_id: z.string(), method: z.string(), params: z.any(), timeout_ms: z.number() }, async (a, s) => {
+  const isFocus = a.method === "Emulation.setFocusEmulationEnabled";
+  const next = (isFocus ? s.focusResults?.shift() : s.sendResults.shift()) ?? "ok";
   save(s);
-  return next === "ok" ? ok({ result: { value: a.method } }) : fail(next.slice(4));
+  if (isFocus && s.focusDelayMs) await new Promise(resolve => setTimeout(resolve, s.focusDelayMs));
+  if (typeof next === "string" && next.startsWith("err:")) return fail(next.slice(4));
+  if (isFocus) {
+    const current = load();
+    current.log.push({ name: "focus_ack", args: { session_id: a.session_id, enabled: a.params.enabled } });
+    save(current);
+  }
+  if (next && typeof next === "object") return ok({ result: { value: next.value } });
+  return ok({ result: { value: a.method } });
 });
 
 await server.connect(new StdioServerTransport());

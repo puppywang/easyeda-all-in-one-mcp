@@ -13,7 +13,7 @@ async (a) => {
     await r.pcb_PrimitiveString.modify(s.primitiveId, { rotation: 0 });
     const c = await r.pcb_PrimitiveString.get(s.primitiveId);
     const bb = await r.pcb_Primitive.getPrimitivesBBox([s.primitiveId]);
-    out.push({ kind: 'string', id: s.primitiveId, text: s.text, x: c.x, y: c.y, align: c.alignMode, bb });
+    out.push({ kind: 'string', id: s.primitiveId, text: s.text, layer: s.layer, x: c.x, y: c.y, align: c.alignMode, bb });
   }
   return { labels: out };
 }

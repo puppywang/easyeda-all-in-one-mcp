@@ -11,8 +11,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { makeFlow } from "../pcb-flow/flow.mjs";
-import { sharedEditor } from "./shared-editor.mjs";
+import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
+import { makeSchematicUpdater } from "./schematic-update.mjs";
+import { placeSchematicComponent } from "./schematic-place.mjs";
 const sharedTab = process.env.EASYEDA_CHROME_TABS_MCP ? sharedEditor(process.env.EASYEDA_CHROME_TABS_MCP) : null;
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -89,6 +91,7 @@ const PAGE_MATCH = process.env.EASYEDA_PAGE_MATCH || "lceda.cn/editor";
 
 // ---------- CDP connection ----------
 let conn = null; // { ws, url, nextId, pending }
+let nativeConnecting, nativeClosing;
 
 async function findEditorWsUrl() {
   const res = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
@@ -120,42 +123,78 @@ function connect(wsUrl) {
         else res(msg.result);
       }
     });
-    ws.on("error", (e) => { if (conn === state) conn = null; reject(e); });
-    ws.on("close", () => { if (conn === state) conn = null; });
+    const disconnected = (error) => {
+      if (conn === state) conn = null;
+      for (const pending of state.pending.values()) pending.reject(error);
+      state.pending.clear();
+    };
+    ws.on("error", (e) => { disconnected(e); reject(e); });
+    ws.on("close", () => disconnected(new Error("CDP connection closed; operation outcome may be unknown")));
   });
+}
+
+async function closeNativeConnection(state = conn) {
+  if (!state) return;
+  if (state.closing) return await state.closing;
+  if (conn === state) conn = null;
+  state.closing = (async () => {
+    if (state.ws.readyState === WebSocket.OPEN) {
+      try { await send(state, FOCUS_EMULATION_METHOD, { enabled: false }, 5000); }
+      catch (error) { console.error("[native-editor] Focus disable was not acknowledged before disconnect: " + error.message); }
+    }
+    state.ws.terminate();
+  })();
+  nativeClosing = state.closing;
+  try { await state.closing; }
+  finally { if (nativeClosing === state.closing) nativeClosing = undefined; }
 }
 
 async function getConn() {
   if (sharedTab) return sharedTab;
+  if (nativeClosing) await nativeClosing;
+  if (nativeConnecting) return await nativeConnecting;
   if (conn && conn.ws.readyState === WebSocket.OPEN) return conn;
-  const wsUrl = await findEditorWsUrl();
-  conn = await connect(wsUrl);
-  return conn;
+  nativeConnecting = (async () => {
+    const state = await connect(await findEditorWsUrl());
+    try { await send(state, FOCUS_EMULATION_METHOD, { enabled: true }, 5000); }
+    catch (error) {
+      await closeNativeConnection(state);
+      throw new Error("Could not enable EDA focus emulation; SDK request was not sent: " + error.message);
+    }
+    conn = state;
+    return state;
+  })().finally(() => { nativeConnecting = undefined; });
+  return await nativeConnecting;
 }
 
-function send(state, method, params) {
+function send(state, method, params, timeoutMs = 120000) {
   if (sharedTab && state === sharedTab) return sharedTab.send(method, params);
   const id = state.nextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       state.pending.delete(id);
       reject(new Error(`CDP timeout: ${method}`));
-    }, 120000);
+    }, timeoutMs);
     state.pending.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
       reject: (e) => { clearTimeout(timer); reject(e); },
     });
-    state.ws.send(JSON.stringify({ id, method, params }));
+    state.ws.send(JSON.stringify({ id, method, params }), (error) => {
+      if (!error || !state.pending.has(id)) return;
+      const pending = state.pending.get(id);
+      state.pending.delete(id);
+      pending.reject(error);
+    });
   });
 }
 
 // Evaluate an async-function source string in the page; returns its (returnByValue) result.
-// docKind ('sch'|'pcb'): if the in-page op reports {__error}, re-open that kind's document and retry
-// once — EasyEDA ops act on the ACTIVE doc, which silently switches (e.g. after importChanges -> PCB).
+// docKind recovery is allowed only for an explicit pre-dispatch failure. An exception can follow a partial write.
 async function cdpEval(asyncFnSrc, docKind) {
   const expression = `(${asyncFnSrc})()`;
+  let activeConnection;
   const doEval = async () => {
-    const c = await getConn();
+    const c = activeConnection = await getConn();
     const r = await send(c, "Runtime.evaluate", {
       expression,
       awaitPromise: true,
@@ -169,12 +208,11 @@ async function cdpEval(asyncFnSrc, docKind) {
     return r.result?.value;
   };
   const run = async () => {
-    if (sharedTab) return await doEval();
     try { return await doEval(); }
-    catch (e) { conn = null; return await doEval(); } // one reconnect retry (socket dropped / navigated)
+    catch (e) { if (!sharedTab) await closeNativeConnection(activeConnection); throw e; } // outcome may be unknown: clean up, never replay
   };
   let val = await run();
-  if (docKind && val && typeof val === "object" && "__error" in val) {
+  if (docKind && val && typeof val === "object" && val.__notDispatched === true && "__error" in val) {
     if (await reopenForKind(docKind)) { const v2 = await run(); if (v2 && typeof v2 === "object") v2._docRetried = true; val = v2; }
   }
   return val;
@@ -184,11 +222,11 @@ async function cdpEval(asyncFnSrc, docKind) {
 async function edaCallRaw(namespace, method, args = []) {
   const src = `async () => {
     const r = window._EXTAPI_ROOT_;
-    if (!r) return { __error: "no _EXTAPI_ROOT_ (open an EasyEDA editor doc)" };
+    if (!r) return { __error: "no _EXTAPI_ROOT_ (open an EasyEDA editor doc)", __notDispatched: true };
     const ns = r[${JSON.stringify(namespace)}];
-    if (!ns) return { __error: "unknown namespace: " + ${JSON.stringify(namespace)} };
+    if (!ns) return { __error: "unknown namespace: " + ${JSON.stringify(namespace)}, __notDispatched: true };
     const fn = ns[${JSON.stringify(method)}];
-    if (typeof fn !== "function") return { __error: "unknown method: " + ${JSON.stringify(namespace)} + "." + ${JSON.stringify(method)} };
+    if (typeof fn !== "function") return { __error: "unknown method: " + ${JSON.stringify(namespace)} + "." + ${JSON.stringify(method)}, __notDispatched: true };
     try { const result = await fn.apply(ns, ${JSON.stringify(args)}); return { __ok: true, result }; }
     catch (e) { return { __error: (e && e.name ? e.name + ": " : "") + (e && e.message ? e.message : String(e)) }; }
   }`;
@@ -197,9 +235,8 @@ async function edaCallRaw(namespace, method, args = []) {
 
 // ---- Active-document tracking + auto-recovery.
 // EasyEDA ops act on the ACTIVE document, which silently switches (e.g. importChanges activates the
-// PCB), so a following sch_/pcb_ op hits the wrong/stale doc and fails. We remember the last schematic
-// page + PCB opened; on a failed sch_/pcb_ op we re-open the right doc and retry ONCE. The retry only
-// fires on an in-page {__error} (the op threw → nothing was created), so creates can't duplicate.
+// PCB), so a following sch_/pcb_ op can target a stale doc. Recovery uses only an explicitly remembered
+// or unambiguous document, and retries only errors marked before the requested operation was dispatched.
 let lastSchPage = null, lastPcb = null;
 async function resolveProjectDocs() {
   const info = await edaCallRaw("dmt_Project", "getCurrentProjectInfo");
@@ -218,16 +255,19 @@ async function rememberOpenedDoc(uuid) {
 }
 async function reopenForKind(kind) {
   let target = kind === "pcb" ? lastPcb : lastSchPage;
-  if (!target) { try { const d = await resolveProjectDocs(); target = kind === "pcb" ? d.pcbs[0] : d.schPages[0]; } catch {} }
-  if (!target) return false;
+  try {
+    const d = await resolveProjectDocs(), candidates = kind === "pcb" ? d.pcbs : d.schPages;
+    if (!candidates.includes(target)) target = candidates.length === 1 ? candidates[0] : null;
+  } catch { return false; }
+  if (!target) return false; // never silently select the first board or schematic page
   try { await openDocumentWait(target, { timeoutMs: 30000 }); } catch { return false; } // keep the caller's original error
   await sleep(350);
   return true;
 }
-// Run fn(); if it returns an in-page {__error}, re-open the kind's doc and retry once.
+// An in-page exception alone does not establish that no mutation happened.
 async function withDocRetry(kind, fn) {
   let r = await fn();
-  if (r && typeof r === "object" && "__error" in r && (kind === "sch" || kind === "pcb")) {
+  if (r && typeof r === "object" && r.__notDispatched === true && "__error" in r && (kind === "sch" || kind === "pcb")) {
     if (await reopenForKind(kind)) { const r2 = await fn(); if (r2 && typeof r2 === "object") r2._docRetried = true; r = r2; }
   }
   return r;
@@ -242,9 +282,14 @@ async function openDocumentWait(uuid, { timeoutMs = 45000, context = "" } = {}) 
     { timeoutMs, what: `opening document ${uuid}`, context });
 }
 
-// uuid of the current project's (first) PCB, or null.
+// Resolve an active/explicitly opened PCB, or the sole PCB. Multiple boards require an explicit selection.
 async function currentPcbUuid() {
   const { pcbs } = await resolveProjectDocs();
+  const current = await edaCallRaw("dmt_SelectControl", "getCurrentDocumentInfo");
+  const active = current?.__ok ? current.result : null;
+  if (active?.documentType === 3 && pcbs.includes(active.uuid)) return active.uuid;
+  if (lastPcb && pcbs.includes(lastPcb)) return lastPcb;
+  if (pcbs.length > 1) throw new Error("This project has several PCBs. Open the intended PCB with open_document first.");
   return pcbs[0] || null;
 }
 
@@ -474,17 +519,15 @@ server.registerTool("lib_search", { title: "Search device library", description:
 // Schematic: components
 server.registerTool(
   "sch_place_component",
-  { title: "Place a component on the schematic", description: "Resolve device by LCSC id, place at (x,y), set designator. For multi-part symbols pass subPartName (e.g. 'FT4232HL-Reel.4'). Returns {primitiveId, designator}.",
-    inputSchema: { lcsc: z.string(), x: z.number(), y: z.number(), designator: z.string().optional(), subPartName: z.string().optional(), rotation: z.number().optional() } },
-  async ({ lcsc, x, y, designator, subPartName, rotation }) => {
-    const src = `async () => { const r=window._EXTAPI_ROOT_; try {
-      const dev=(await r.lib_Device.getByLcscIds([${JSON.stringify(lcsc)}]))[0];
-      if(!dev) return {__error:"LCSC not resolved: ${lcsc}"};
-      const c=await r.sch_PrimitiveComponent.create(dev, ${x}, ${y}, ${subPartName?JSON.stringify(subPartName):"undefined"}, ${rotation||0}, false, true, true);
-      if(!c||!c.primitiveId) return {__error:"create returned "+JSON.stringify(c)};
-      ${designator?`await r.sch_PrimitiveComponent.modify(c.primitiveId,{designator:${JSON.stringify(designator)}});`:""}
-      return {__ok:true,result:{primitiveId:c.primitiveId, designator:${designator?JSON.stringify(designator):"c.designator"}, x:${x}, y:${y}}};
-    } catch(e){ return {__error:e.name+": "+e.message}; } }`;
+  { title: "Place a component on the schematic",
+    description: "Resolve an LCSC device, create it, then explicitly normalize x/y/rotation/mirror with modify and verify a fresh get. " +
+      "This compensates for SDK builds whose create and modify rotation directions differ, while preserving the new device BOM/uniqueId. " +
+      "For multi-part symbols pass subPartName. Returns actual pose, device/footprint refs, BOM fields and poseVerified.",
+    inputSchema: { lcsc: z.string(), x: z.number(), y: z.number(), designator: z.string().optional(),
+      subPartName: z.string().optional(), rotation: z.number().optional(), mirror: z.boolean().optional() } },
+  async args => {
+    const src = 'async () => { const r=window._EXTAPI_ROOT_; try { return { __ok: true, result: await (' +
+      placeSchematicComponent.toString() + ')(r, ' + JSON.stringify(args) + ') }; } catch(e) { return { __error: e.name + ": " + e.message }; } }';
     return text(unwrap(await cdpEval(src)));
   }
 );
@@ -553,8 +596,8 @@ server.registerTool("sch_create_net_port", { title: "Create a net port (named si
   inputSchema: { direction: z.enum(["BI", "IN", "OUT"]), net: z.string(), x: z.number(), y: z.number(), rotation: z.number().optional(), mirror: z.boolean().optional() } },
   async ({ direction, net, x, y, rotation = 0, mirror = false }) => text(unwrap(await edaCall("sch_PrimitiveComponent", "createNetPort", [direction, net, x, y, rotation, mirror]))));
 
-server.registerTool("sch_delete", { title: "Delete a schematic primitive", description: "Delete by primitiveId. kind: 'component' (default), 'wire', 'rectangle', or 'text'.",
-  inputSchema: { primitiveId: z.string(), kind: z.enum(["component", "wire", "rectangle", "text"]).optional() } },
+server.registerTool("sch_delete", { title: "Delete schematic primitives", description: "Delete one primitive ID or a nonempty array of IDs of the same kind in one SDK call. kind: 'component' (default, also flags/ports), 'wire', 'rectangle', or 'text'. Acts on the active schematic page. For wires, pass WIRE primitive IDs from getAll/getState_PrimitiveId, never source LINE IDs; source geometry is only for readback verification. A timeout does not cancel in-page async work. After an uncertain outcome, inspect the running operation and remaining IDs before another deletion.",
+  inputSchema: { primitiveId: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]), kind: z.enum(["component", "wire", "rectangle", "text"]).optional() } },
   async ({ primitiveId, kind }) => {
     const ns = kind === "wire" ? "sch_PrimitiveWire" : kind === "rectangle" ? "sch_PrimitiveRectangle" : kind === "text" ? "sch_PrimitiveText" : "sch_PrimitiveComponent";
     return text(unwrap(await edaCall(ns, "delete", [primitiveId])));
@@ -1287,76 +1330,25 @@ server.registerTool("sch_run_drc", {
   return text({ passed: raw === true, strict: s, raw });
 });
 
-server.registerTool("sch_update_to_pcb", {
-  title: "Update schematic changes to PCB (headless with UI confirmation handling)",
-  description: "Saves the active schematic, opens the project's PCB, calls pcb_Document.importChanges(), auto-clicks the " +
-    "'应用修改 / Apply Changes' modal confirmation if shown, waits for pads to load, saves the PCB, and returns pad/net summary. " +
-    "Opening the PCB and the import each wait up to openTimeoutMs; past that the call fails with 'still running' while the " +
-    "editor keeps working (the first open of a new project's PCB can take tens of seconds). Calling the tool again then " +
-    "joins the pending open / import instead of starting it twice, so a repeat call never imports twice.",
-  inputSchema: {
-    autoConfirm: z.boolean().optional(),
-    waitMs: z.number().optional().describe("after the import, wait up to this long for the pad count to settle (default 3500 ms); not a timeout"),
-    openTimeoutMs: z.number().optional().describe("how long to wait for the PCB to open, and again for importChanges (default 45000 ms each)"),
-  },
-}, async ({ autoConfirm, waitMs, openTimeoutMs } = {}) => {
-  const doConfirm = autoConfirm !== false;
-  const settleMs = waitMs ?? 3500;
-  const budget = openTimeoutMs ?? 45000;
-  const pcbUuid = await currentPcbUuid();
-  if (!pcbUuid) throw new Error("No PCB document found in current project");
-  const key = `import:${pcbUuid}`;
-  // An earlier call timed out with the import still running: join it. Saving the schematic first would switch the
-  // editor back to the schematic in the middle of that import.
-  if (!(await pageJobPending(key))) await edaCall("sch_Document", "save", []);
-  const opened = await openDocumentWait(pcbUuid, { timeoutMs: budget,
-    context: "sch_update_to_pcb: the schematic is saved, nothing has been imported yet. " });
-  lastPcb = pcbUuid;
-  await sleep(800);
-  // The confirmation modal is clicked from the poll loop, so it works whichever comes first: importChanges
-  // resolving or the modal appearing.
-  const clickApply = doConfirm ? `(r, job) => {
-    if (!job || job.flags.confirmed) return;
-    const b = [...document.querySelectorAll('button')].find(b => b.offsetParent !== null &&
-      /^(应用修改|Apply Changes|确认|确定)$/.test((b.innerText || "").trim()));
-    if (b) { b.click(); job.flags.confirmed = true; }
-  }` : undefined;
-  const imp =await runPageJob(key, "(r) => r.pcb_Document.importChanges()", { timeoutMs: budget, stepSrc: clickApply,
-    what: "pcb_Document.importChanges()", context: "sch_update_to_pcb: the PCB is open. " });
-  let modalConfirmed = !!imp.flags.confirmed;
-  if (doConfirm && !modalConfirmed) { // the modal usually appears just after importChanges resolves
-    const s = await pollPageJob(key, { timeoutMs: 3000, intervalMs: 200, stepSrc: clickApply, until: (x) => !!x.flags?.confirmed });
-    modalConfirmed = !!s.flags?.confirmed;
-  }
-  const padCount = async () => unwrap(await cdpEval(`async () => ({ __ok: true,
-    result: ((await window._EXTAPI_ROOT_.pcb_PrimitivePad.getAll().catch(() => [])) || []).length })`));
-  const t0 = Date.now();
-  let prev = -1;
-  while (Date.now() - t0 < settleMs) { // sleep in Node: page timers are throttled in a background tab
-    await sleep(500);
-    const n = await padCount();
-    if (n > 0 && n === prev) break;
-    prev = n;
-  }
-  const summary = unwrap(await cdpEval(`async () => {
-    const r = window._EXTAPI_ROOT_;
-    const pads = (await r.pcb_PrimitivePad.getAll().catch(() => [])) || [];
-    const comps = (await r.pcb_PrimitiveComponent.getAll().catch(() => [])) || [];
-    const cnt = {}; let un = 0;
-    for (const p of pads) { if (p.net) cnt[p.net] = (cnt[p.net] || 0) + 1; else un++; }
-    const saved = await r.pcb_Document.save().catch(() => false);
-    return { __ok: true, result: { pcbComps: comps.length, totalPads: pads.length, nets: Object.keys(cnt).length,
-      unconnectedPads: un, saved: saved === true } };
-  }`));
-  return text({
-    pcbUuid,
-    importReturned: imp.value,
-    modalConfirmed,
-    ...summary,
-    seconds: { openPcb: opened.seconds, importChanges: imp.seconds },
-    ...(opened.joined || imp.joined ? { joinedPending: { open: opened.joined, import: imp.joined } } : {}),
-  });
+const updateSchematicToPcb = makeSchematicUpdater({
+  evalFn: cdpEval, openDocumentWait, pageJobs: { pollPageJob, pageJobPending, runPageJob }, sleep,
+  onPcbOpened: uuid => { lastPcb = uuid; },
 });
+server.registerTool("sch_update_to_pcb", {
+  title: "Update schematic changes to an exact PCB",
+  description: "Resolve the PCB paired with the active schematic/PCB, or validate explicit projectUuid and pcbUuid. " +
+    "Reject a source from another board. Save the active source schematic when present, open the exact PCB, verify " +
+    "its identity before importChanges, Apply Changes confirmation and save, then return pad/net summary. " +
+    "When the PCB is already active, the board's previously saved schematic is used. Pending calls join the same " +
+    "page job; inspect the editor before repeating a call whose outcome is uncertain.",
+  inputSchema: {
+    projectUuid: z.string().optional().describe("expected project UUID; mismatch stops before any save/import"),
+    pcbUuid: z.string().optional().describe("exact target PCB UUID, recommended in projects with several boards"),
+    autoConfirm: z.boolean().optional(),
+    waitMs: z.number().min(0).optional().describe("after import, wait up to this long for pad count to settle (default 3500 ms)"),
+    openTimeoutMs: z.number().positive().optional().describe("wait budget for opening the PCB and again for importChanges (default 45000 ms each)"),
+  },
+}, async args => text(await updateSchematicToPcb(args)));
 
 server.registerTool("pcb_net_summary", { title: "PCB net summary (connectivity ground-truth)", description: "Opens the project's PCB, then counts pads per net via pcb_PrimitivePad.getAll(). Best way to verify schematic connectivity after 'update to PCB'.", inputSchema: {} },
   async () => {
@@ -1454,7 +1446,7 @@ server.registerTool("inventory_search", {
 
 server.registerTool("inventory_sync", {
   title: "Sync LCSC order history into owned-parts inventory",
-  description: "Runs inventory/sync_orders.py (or --reprocess) to refresh inventory.json and boxes.json, clears the MCP cache, and returns the updated inventory counts.",
+  description: "Legacy static-cookie synchronizer using cookies.json; reprocessOnly rebuilds the saved order archive offline. This does not refresh browser login. For a signed-in shared Chrome session, use inventory/capture_from_chrome.mjs followed by inventory_import_snapshot. Legacy synchronization clears the MCP cache and returns inventory counts.",
   inputSchema: { reprocessOnly: z.boolean().optional() },
 }, async ({ reprocessOnly } = {}) => {
   const py = process.env.PYTHON || "python";
@@ -1471,6 +1463,37 @@ server.registerTool("inventory_sync", {
   const out = ((p.stdout || "") + "\n" + (p.stderr || "")).trim();
   const tail = out.split(/\r?\n/).slice(-8).join("\n");
   return text({ ok: p.status === 0, exitCode: p.status, uniqueKinds: vals.length, totalPcs, stdoutTail: tail, error: inv.__error || undefined });
+});
+
+server.registerTool("inventory_import_snapshot", {
+  title: "Validate or publish a complete browser-collected LCSC inventory snapshot",
+  description: "Pure local-data import; does not connect a browser or read cookies. Default mode=validate checks complete pagination, a stable first-page bookend and retention of prior active orders. Publish requires expectedInventorySha256 from validation and an explicit LCSC_INVENTORY path, stages all outputs, backs up existing files, and publishes inventory.json after its companions. Use inventory/capture_from_chrome.mjs on an explicitly shared signed-in shop tab to collect the input.",
+  inputSchema: {
+    snapshotPath: z.string().min(1),
+    mode: z.enum(["validate", "publish"]).optional(),
+    expectedInventorySha256: z.string().regex(/^(?:[a-f0-9]{64}|absent)$/).optional(),
+  },
+}, async ({ snapshotPath, mode = "validate", expectedInventorySha256 }) => {
+  if (mode === "publish" && (!process.env.LCSC_INVENTORY || INVENTORY_PATH === SAMPLE_INV_JSON)) {
+    return { ...text({ ok: false, error: { code: "PRIVATE_INVENTORY_PATH_REQUIRED",
+      message: "Set LCSC_INVENTORY to the intended private inventory file before publishing." } }), isError: true };
+  }
+  const args = [join(REPO_ROOT, "inventory", "import_snapshot.py"), "--snapshot", snapshotPath,
+    "--inventory", INVENTORY_PATH, "--mode", mode,
+    ...(expectedInventorySha256 ? ["--expected-sha256", expectedInventorySha256] : [])];
+  const result = spawnSync(process.env.PYTHON || "python", args, {
+    encoding: "utf-8", timeout: 30000, maxBuffer: 1024 * 1024, windowsHide: true,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  let report;
+  try { report = JSON.parse((result.stdout || "").trim()); }
+  catch {
+    report = { ok: false, error: { code: "IMPORT_PROCESS_FAILED",
+      message: "Local import did not return a completed result. Inspect the import lock and backups before retrying a publish." } };
+  }
+  if (result.status !== 0) report.ok = false;
+  if (report.ok && mode === "publish") _invCache = { mtime: 0, data: null };
+  return { ...text(report), ...(report.ok ? {} : { isError: true }) };
 });
 
 server.registerTool("pcb_setup_board", {
@@ -1661,7 +1684,7 @@ server.registerTool("inventory_check_bom", {
 // ---------- pcb-flow: engine-driven placement / routing (see pcb-flow/flow.mjs) ----------
 // Coarse steps instead of primitive-by-primitive drawing: the SA placer and the autorouter solve geometry,
 // the editor only receives finished results. Each step works in `workDir` (must hold floorplan.json).
-const flow = makeFlow({ evalFn: (src) => cdpEval(src), cdpSend: async (m, p) => send(await getConn(), m, p) });
+const flow = makeFlow({ evalFn: (src) => cdpEval(src), cdpSend: async (m, p) => send(await getConn(), m, p), openDocumentWait });
 const workDir = z.string().describe("board work directory holding floorplan.json (written with defaults from the board outline if missing); outputs go to <workDir>/work/");
 const flowTool = (name, title, description, inputSchema, fn) =>
   server.registerTool(name, { title, description, inputSchema }, async (a) => {
@@ -1680,8 +1703,15 @@ flowTool("pcb_flow_place_optimize", "Optimise placement (simulated annealing)",
   { workDir, seeds: z.number().optional(), iters: z.number().optional(), top: z.number().optional() },
   ({ workDir, ...o }) => flow.placeOptimize(workDir, o));
 
+flowTool("pcb_flow_clear_routing", "Clear routing copper on an exact PCB",
+  "Save the complete live PCB source, validate the project/PCB/design fingerprint, then remove top-level copper tracks/arcs/vias/fills/normal polylines. " +
+  "Verify no selected source copper remains and all protected source bodies are unchanged. Preserve Regions, footprint primitives, outline and silk. " +
+  "Pours stay unless removePours=true. Exact projectUuid/documentUuid may instead be supplied by floorplan.target. No automatic replay.",
+  { workDir, projectUuid: z.string().optional(), documentUuid: z.string().optional(), removePours: z.boolean().optional() },
+  ({ workDir, ...o }) => flow.clearRouting(workDir, o));
+
 flowTool("pcb_flow_apply_placement", "Apply a placement candidate",
-  "Delete all tracks/vias/pours, then move components to candidate `seed` from work/candidates.json, and re-read work/board.json " +
+  "Back up the live PCB and clear source-verified routing copper/pours, then move components to candidate `seed` from work/candidates.json, and re-read work/board.json " +
   "so it holds the new placement (returned as board).",
   { workDir, seed: z.number() }, ({ workDir, seed }) => flow.applyPlacement(workDir, seed));
 
@@ -1694,9 +1724,10 @@ const routeOpts = {
   timeoutSec: z.number().optional().describe("time budget; the router stops and keeps its best result (default 150)"),
   optimize: z.boolean().optional().describe("run the optimizer within timeoutSec (default true); false = route only, ~1 min on RC4, deterministic"),
   engine,
-  seeds: z.number().int().min(1).max(16).optional().describe("freerouting: route this many times in parallel with different " +
-    "routing orders and keep the best (default 1). Results vary a lot with the order; 4-8 seeds cost about one run's time on a " +
-    "multi-core machine. autoroute/explore rank the runs with the free-router score, route_dsn by unrouted / violations / vias"),
+  seeds: z.number().int().min(1).max(16).optional().describe("freerouting: try this many routing orders and keep the best (default 1). " +
+    "Seeds run serially unless jobs is explicitly increased. autoroute/explore use free-router scores; route_dsn uses unrouted / violations / vias"),
+  jobs: z.number().int().min(1).max(16).optional().describe("maximum concurrent router jobs (default 1)"),
+  optimizerThreads: z.number().int().min(1).max(16).optional().describe("optimizer threads per router job (default 1); autorouting is single-threaded"),
   routerParams: z.record(z.union([z.string(), z.number(), z.boolean()])).optional().describe("extra Freerouting 2.6 settings, " +
     "passed as --router.<key>=<value>, e.g. {\"scoring.via_costs\": 50, \"autorouter.priority_net_classes\": \"USB_DP,USB_DM\"} " +
     "(dsn_prep gives every net its own class). Defaults: scoring.default_undesired_direction_trace_cost=1.25, automatic_neckdown=false; floorplan.json " +
@@ -1713,18 +1744,34 @@ flowTool("pcb_flow_router_setup", "Install / check the autorouters",
 
 flowTool("pcb_flow_route_dsn", "Route a Specctra DSN file (no editor)",
   "Run the autorouter on any Specctra .dsn (EasyEDA, KiCad, ...) and write the .ses next to it (or to `ses`). " +
-  "Returns unrouted connections, vias, new clearance violations (pre-existing ones inside footprints are counted separately), " +
-  "and the SES / log paths. Declare power/ground pours as (plane ...) in the DSN, or they are routed as traces.",
+  "Returns unrouted connections, vias, raw clearance totals, verified added violations, importGate and DSN/SES-bound evidence with its file path. " +
+  "Nonzero baselines require complete physical violation sets; raw count subtraction cannot pass the gate. " +
+  "Declare power/ground pours as (plane ...) in the DSN, or they are routed as traces.",
   { dsn: z.string().describe("absolute path of the .dsn"), ses: z.string().optional().describe("output .ses path (default <dsn>.ses)"), ...routeOpts },
   (o) => flow.routeDsn(o));
 
+flowTool("pcb_flow_import_routing", "Import a previously verified routing job",
+  "Import the original job returned by pcb_flow_autoroute(doImport:false), without rerouting. Requires its original jobPath and jobSha256. " +
+  "Revalidate the saved job, full source backup, original project/PCB/design fingerprint, DSN/SES hashes and physical violation difference. " +
+  "A job with a frozen floorplan.route_validation policy also requires its reviewed validation sidecar and report hashes; endpoint lengths/types are recomputed before dispatch. " +
+  "Preserves per-segment widths and pour definitions; refuses changed or incomplete jobs before editor mutation.",
+  { jobPath: z.string().describe("the returned job.file"), jobSha256: z.string().regex(/^[a-f0-9]{64}$/).describe("the original returned job.sha256"),
+    validationPath: z.string().min(1).optional().describe("immutable USB route-validation sidecar for a job that requires independent audits"),
+    validationSha256: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("original reviewed sidecar SHA-256"),
+    keepExisting: z.boolean().optional() },
+  (o) => flow.importRouting(o));
+
 flowTool("pcb_flow_autoroute", "Autoroute (Freerouting 2.6 / fastroute)",
   "Export Specctra DSN, inject floorplan net_rules, barrier keepout and the pours as planes (floorplan dsn_planes: solid | shared | off), " +
-  "run the autorouter headless, import the SES and re-apply net widths. " +
+  "run the autorouter headless and import the SES with its per-segment widths preserved. " +
   "Returns unrouted count, vias, clearance violations; with seeds > 1 (or score=true) also the free-router quality score " +
-  "(lower is better; same metrics as `free-router bench`) and every run. Set doImport=false to only score. " +
-  "Importing first deletes the existing copper tracks/arcs and all vias (the router routed the board from scratch, so its result " +
-  "replaces them; pours, outline and silkscreen stay), so calling it again re-routes instead of stacking copper. " +
+  "(lower is better; same metrics as `free-router bench`) and every run. doImport=false keeps failed/unknown evidence as diagnostics with importGate, " +
+  "and saves the original PCB source/fingerprint plus immutable routing artifacts in job.file/job.sha256 for pcb_flow_import_routing. " +
+  "Physical clearance uses a complete input/output identity set difference bound to both artifact SHA-256 hashes; nonzero counts without proof block import. " +
+  "An explicit floorplan.route_validation policy is frozen with board/schematic/rules/mapping inputs into the new job and blocks automatic import until independent audits are supplied. " +
+  "Before importing, saves the full live PCB source + input DSN, checks the routing gate, and verifies the same project, PCB and unchanged content. " +
+  "Importing first deletes source-verified free copper tracks/arcs/vias/fills/normal polylines and checks for residual copper and protected-record changes. " +
+  "Pour definitions, Regions, footprint primitives, outline and silkscreen stay. " +
   "imported.cleared counts what was removed. Re-run pcb_flow_stitch / pcb_flow_pours afterwards if you used them.",
   { workDir, doImport: z.boolean().optional(),
     keepExisting: z.boolean().optional().describe("true = import on top of the existing tracks/vias without deleting them (default false)"),
@@ -1752,15 +1799,39 @@ flowTool("pcb_flow_silk", "Auto-place silkscreen labels",
   "(bottom silk as fallback for connector pin labels, see floorplan.silk.pin_label_connector).",
   { workDir }, ({ workDir }) => flow.silk(workDir));
 
-flowTool("pcb_flow_stitch", "Add stitching vias",
-  "Place floorplan.stitch vias for each pour net at legal sites nearest that net's pads (clear of pads/tracks/vias/bodies/edge), " +
-  "then rebuild the pours so they clear the new vias.",
-  { workDir }, ({ workDir }) => flow.stitch(workDir));
+flowTool("pcb_flow_stitch", "Plan or apply connected return vias",
+  "Default dryRun:true reads the actual PCB, footprint geometry, native manufacturing limits and filled planes; " +
+  "plans floorplan.stitch explicit ref/pad or current nearViaId targets with optional short pad-to-via connections. " +
+  "Returns state:planned, executed:false, per-target results, planPath and planSha256. " +
+  "Apply with dryRun:false plus that planPath/hash; the current source, pads, footprints, rules and poured geometry must still match. " +
+  "Every target must pass. A target throughPad permission requires reviewed candidates and the exact current undrilled GND SMD pad; " +
+  "it exempts only that pad and its explicitly permitted owner body, with the complete via copper contained in the pad. " +
+  "Execution records only its own IDs, rebuilds pours, requires zero geometric DRC and no new connectivity identities, " +
+  "and rolls back its own primitives on failure. A running transaction is not completion: poll with transactionId; " +
+  "rollback:true plus transactionId/planSha256 explicitly rolls back an applied unchanged transaction. No write is replayed. " +
+  "All coordinates and dimensions are mil. Legacy count/x_range placement is not supported.",
+  { workDir, dryRun: z.boolean().optional(), planPath: z.string().optional(), planSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    transactionId: z.string().optional(), rollback: z.boolean().optional() },
+  ({ workDir, ...options }) => flow.stitch(workDir, options));
 
 flowTool("pcb_flow_drc", "DRC summary", "Run pcb_Drc.check and return error categories with counts and up to 3 example messages each, with the real values filled in: " +
   "objects (type, net, id), actual vs required distance, position in mil, layer and the primitive ids, " +
   "e.g. 'Track(+5V): e188 to Slot Region: e1e40 distance is 0.5mil, should be >= 11.8mil @ (-397.2, 51.4) mil, Top Layer [ids …]'.",
   {}, () => flow.drc());
+
+flowTool("pcb_flow_drc_gate", "DRC gate (pass / fail)",
+  "Rebuild the pours, run the editor DRC and gate on it. baseline 'save' stores the current error categories as " +
+  "<workDir>/work/drc_baseline.json (run it once on the board before routing, so errors that were already there, " +
+  "such as a copied project's netlist mismatch, do not fail the gate); 'compare' (default) passes when no category " +
+  "has more errors than the baseline (no baseline file = zero errors allowed); 'none' allows zero errors. " +
+  "Returns pass, new [{category, count, baseline, examples}], known, fixed. rules (default true): saves the editor's " +
+  "DRC rule configuration to work/drc_rules.json and checks it against the fab parameters (free-router fab check): " +
+  "rules.limits are the widths / gaps routing must keep (the stricter of fab and editor), rules.looser / warning list " +
+  "editor rules looser than what the fab can make. free-router rules gen --work picks up drc_rules.json.",
+  { workDir, baseline: z.enum(["compare", "save", "none"]).optional(),
+    rebuild: z.boolean().optional().describe("rebuild all pours first (default true)"),
+    rules: z.boolean().optional().describe("save and check the editor's DRC rules (default true)") },
+  ({ workDir, baseline, rebuild, rules }) => flow.drcGate(workDir, { baseline, rebuild, rules }));
 
 flowTool("pcb_flow_metrics", "Routing metrics", "Track segments, length per layer (mm), width histogram, vias per net.",
   {}, () => flow.metrics());
@@ -1775,7 +1846,9 @@ const flowMove = z.object({ ref: z.string(), x: z.number(), y: z.number(), rot: 
 
 server.registerTool("pcb_flow_analyze", {
   title: "Routability feedback for placement (free-router)",
-  description: "Snapshot the live PCB (board, tracks, DSN, and best-effort the schematic parts -> work/sch.json) and run the " +
+  description: "Snapshot the live PCB (board, tracks, DSN), read every page in its exact schematic group and restore the original document. " +
+    "Atomically replace work/sch.json only after full page/part/source identity checks; partial reads preserve the old file and report schematicComplete=false. " +
+    "Every schematic part retains pageUuid and page-local coordinates. Run the " +
     "free-router analyser (with its global router). Returns a Markdown summary for the placement agent: metrics (crossings, vias, " +
     "unrouted, congestion, global-route estimate, decap/crystal distance, diff-pair skew) and issues with region, nets, blamed " +
     "components + why, and suggested moves (from pose -> to {ref,x,y,rot}) whose gain was verified on a copy (proxy screen, then " +
@@ -2018,17 +2091,15 @@ server.registerTool("pcb_order_jlc", {
 });
 
 const transport = new StdioServerTransport();
-if (sharedTab) {
-  let closed = false;
-  const cleanup = async (exitAfter = false) => {
-    if (!closed) {
-      closed = true;
-      await sharedTab.close().catch(() => {});
-    }
-    if (exitAfter) process.exit(0);
-  };
-  process.stdin.once("end", () => { void cleanup(true); });
-  process.once("SIGINT", () => { void cleanup(true); });
-  process.once("SIGTERM", () => { void cleanup(true); });
-}
+let cleanupPromise;
+const cleanup = async () => {
+  cleanupPromise ??= (sharedTab ? sharedTab.close() : closeNativeConnection()).catch((error) => {
+    console.error("[easyeda-mcp] Editor connection cleanup failed: " + error.message);
+  });
+  await cleanupPromise;
+  process.exit(0);
+};
+process.stdin.once("end", () => { void cleanup(); });
+process.once("SIGINT", () => { void cleanup(); });
+process.once("SIGTERM", () => { void cleanup(); });
 await server.connect(transport);

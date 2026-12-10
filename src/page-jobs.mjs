@@ -7,7 +7,7 @@
 // made while the same job is still pending (e.g. after a timeout) joins it instead of starting it again.
 
 export const sleep = (ms) => new Promise((z) => setTimeout(z, ms));
-export const JOB_STALE_MS = 10 * 60 * 1000; // a job pending longer than this is treated as lost and started again
+export const JOB_STALE_MS = 10 * 60 * 1000; // only reversible open jobs may restart after this; imports keep their unknown outcome
 export const isEvalTimeout = (e) => /timed out|timeout/i.test(String((e && e.message) || e));
 
 function unwrap(v) {
@@ -22,18 +22,18 @@ const backgroundHint = (s) => (s && s.visibility === "hidden"
 
 // evalFn(src): evaluates the source of an async function in the editor page and returns its value.
 export function makePageJobs(evalFn) {
-  // callSrc: source of an async function (r) => value, where r is window._EXTAPI_ROOT_. Returns { joined }.
+  // callSrc: source of an async function (r, job) => value; r is window._EXTAPI_ROOT_, job holds operation flags. Returns { joined }.
   async function startPageJob(key, callSrc) {
     return unwrap(await evalFn(`async () => {
       const r = window._EXTAPI_ROOT_;
       if (!r) return { __error: "no _EXTAPI_ROOT_ (open an EasyEDA editor doc)" };
       const jobs = (window.__mcpJobs ||= {});
       let job = jobs[${JSON.stringify(key)}];
-      const joined = !!job && job.state === "pending" && Date.now() - job.t0 < ${JOB_STALE_MS};
+      const joined = !!job && job.state === "pending" && (${JSON.stringify(key.startsWith("import:"))} || Date.now() - job.t0 < ${JOB_STALE_MS});
       if (!joined) {
         job = jobs[${JSON.stringify(key)}] = { state: "pending", t0: Date.now(), flags: {} };
         const fn = (${callSrc});
-        Promise.resolve().then(() => fn(r)).then((v) => {
+        Promise.resolve().then(() => fn(r, job)).then((v) => {
           try { job.value = v === undefined ? null : JSON.parse(JSON.stringify(v)); } catch { job.value = String(v); }
           job.state = "done"; job.t1 = Date.now();
         }, (e) => {
@@ -57,7 +57,7 @@ export function makePageJobs(evalFn) {
         last = unwrap(await evalFn(`async () => {
           const r = window._EXTAPI_ROOT_;
           const job = (window.__mcpJobs || {})[${JSON.stringify(key)}];
-          ${stepSrc ? `try { await (${stepSrc})(r, job); } catch {}` : ""}
+          ${stepSrc ? `try { await (${stepSrc})(r, job); } catch (e) { return { __error: e.message || String(e) }; }` : ""}
           const visibility = document.visibilityState;
           if (!job) return { __ok: true, result: { state: "missing", visibility } };
           return { __ok: true, result: { state: job.state, value: job.value, error: job.error, flags: job.flags,
@@ -75,7 +75,7 @@ export function makePageJobs(evalFn) {
 
   async function pageJobPending(key) {
     const v = unwrap(await evalFn(`async () => { const job = (window.__mcpJobs || {})[${JSON.stringify(key)}];
-      return { __ok: true, result: !!job && job.state === "pending" && Date.now() - job.t0 < ${JOB_STALE_MS} }; }`));
+      return { __ok: true, result: !!job && job.state === "pending" && (${JSON.stringify(key.startsWith("import:"))} || Date.now() - job.t0 < ${JOB_STALE_MS}) }; }`));
     return v === true;
   }
 

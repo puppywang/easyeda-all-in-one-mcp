@@ -12,7 +12,7 @@
    - 调用立创 JSON 订单接口生成按料号聚合的 `inventory.json` 与按发货盒归纳的 `boxes.json`；
    - MCP 侧内置按文件 mtime 自动热加载缓存以及电阻/电容单位等价归一化检索。
 4. **混合几何与布线引擎（[`pcb-flow/`](../pcb-flow/flow.mjs)）**：
-   - 让大模型只写声明式 `floorplan.json` 约束，高密度坐标计算由 Python（支持隔离带与矩形板的模拟退火布局 `placer.py`、DSN 规则重写 `dsn_prep.py`、合法过孔选点 `stitch.py`、丝印避让 `silk_placer.py`）与 Freerouting 完成，最后通过 `eda.*` API 一次性写回编辑器。
+   - 让大模型只写声明式 `floorplan.json` 约束，高密度坐标计算由 Python（支持隔离带与矩形板的模拟退火布局 `placer.py`、DSN 规则重写 `dsn_prep.py`、丝印避让 `silk_placer.py`）与 Freerouting 完成。回流过孔由 `stitch-*` 模块读取实际板框、全局焊盘、封装孔体和填充铜，生成带源/几何指纹的有界局部计划；应用使用公开 `eda.*` API、独立事务状态、原生 DRC 与仅自身 ID 的回滚。详见 [STITCHING.md](STITCHING.md)。
 5. **布局-布线反馈回路（`pcb_flow_analyze` / `pcb_flow_apply_moves`）**：
    - `pcb_flow_analyze` 从编辑器快照 `board.json`、`tracks.json` 和 DSN，调用独立的 free-router 分析器，返回拥塞、飞线交叉、扇出带阻塞、退耦/晶振距离、差分对质量等问题。每条问题带区域、网络、责任器件和原因，附带在副本上验证过收益的移动建议，以及可写回 `floorplan.json` 的布局规则；
    - 传入 `moves` 时只离线试算，不写编辑器；传入 `compareTo: "previous"` 时附上与上一轮真实板状态的差异。agent 采纳建议后用 `pcb_flow_apply_moves` 写回，再重新布线、分析，循环迭代。

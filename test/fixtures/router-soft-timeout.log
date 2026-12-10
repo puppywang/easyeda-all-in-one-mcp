@@ -1,0 +1,7 @@
+Board has 4 pre-existing clearance violations.
+Auto-routing pass #8 completed (34 unrouted and 4 violations).
+Routing fallback skipped: the pass loop stopped at its cancelled with 34 unrouted, 0 new violations (4 total), score 853.29.
+Auto-routing stage completed with timeout: started with 250 unrouted nets, completed in 336.12 seconds, final score: 853.29 (34 unrouted and 4 violations).
+Pair post-processing completed: final score 853.29 (34 unrouted and 4 violations).
+Job 'fixture-session\\fixture-job' finished with state: TIMED_OUT (elapsed: 6 minutes 2.04 seconds).
+Final physical DRC: incomplete connections: 34, clearance violations: 4

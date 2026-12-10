@@ -2,8 +2,10 @@
 // a pinned release from the project's official GitHub page, SHA256-verified, unpacked under
 // <routers dir>/<name>-<version>/ (Windows: %LOCALAPPDATA%\easyeda-mcp\routers; else $XDG_DATA_HOME or ~/.local/share).
 // The routers run as separate processes (DSN in, SES out); they are GPL-3.0 and are downloaded, not redistributed here.
+// A local build of Freerouting (e.g. the free-router fork with diff-pair length matching) can be installed next to
+// them with `node pcb-flow/install_router.mjs <freerouting-cli>`; it is then used instead of the pinned release.
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -12,8 +14,10 @@ const gh = (repo, tag) => (asset) => `https://github.com/${repo}/releases/downlo
 
 export const ROUTERS = {
   // Freerouting native CLI (no Java). Deterministic without the optimizer; reads planes and diff pairs from the DSN.
+  // A local build (install_router.mjs) takes the place of the release; `version` is then the build's.
   freerouting: {
-    version: "2.6.0", exe: "freerouting-cli", env: "FREEROUTING_CLI", license: "GPL-3.0",
+    release: "2.6.0", local: true, exe: "freerouting-cli", env: "FREEROUTING_CLI", license: "GPL-3.0",
+    get version() { return routerStatus("freerouting").version; },
     home: "https://github.com/freerouting/freerouting", url: gh("freerouting/freerouting", "v2.6.0"),
     assets: {
       "win32-x64": ["freerouting-cli-2.6.0-windows-x64.zip", "2a93b1521468a2c8f27dadd2ac891b831448968e1ab8d5d3cf390d73b7fec263"],
@@ -25,7 +29,7 @@ export const ROUTERS = {
   },
   // fastroute: Rust port of Freerouting. Optional; weaker plane handling on RC4 (see free-router docs/router-engine-trial.md).
   fastroute: {
-    version: "0.1.16", exe: "fastroute", env: "FASTROUTE", license: "GPL-3.0",
+    release: "0.1.16", get version() { return this.release; }, exe: "fastroute", env: "FASTROUTE", license: "GPL-3.0",
     home: "https://github.com/parisxmas/fastroute", url: gh("parisxmas/fastroute", "v0.1.16"),
     assets: {
       "win32-x64": ["fastroute-0.1.16-windows-x64.zip", "851566bcb2901c24a2692c153507c46ab75a56344a6156665d9b9dfb804ef1ed"],
@@ -71,16 +75,40 @@ function findExe(dir, exeName, depth = 3) {
   return null;
 }
 
-/** Where a router is (or would be) installed: { name, version, path|null, source: env|installed|missing, dir }. */
+/** Freerouting's user data folder for pcb-flow runs (FREEROUTING__USER_DATA_PATH, default <routers dir>/freerouting-userdata).
+ *  Kept apart from the user's own (%APPDATA%/freerouting): a build with another version string re-saves the
+ *  freerouting.json it finds there and drops its router settings, which changes every later run of any build. */
+export function routerUserData() {
+  const p = process.env.FREEROUTING__USER_DATA_PATH || join(routersDir(), "freerouting-userdata");
+  mkdirSync(p, { recursive: true });
+  return p;
+}
+
+/** A local build installed with installLocal: { version, sha256, from, installed, path, dir } or null. */
+export function localBuild(name) {
+  const dir = join(routersDir(), `${name}-local`);
+  const path = join(dir, ROUTERS[name].exe + EXE);
+  if (!existsSync(path)) return null;
+  let info = {};
+  try { info = JSON.parse(readFileSync(join(dir, "local.json"), "utf-8")); } catch {}
+  return { version: info.version || "local", sha256: info.sha256 || null, from: info.from || null,
+    installed: info.installed || null, path, dir };
+}
+
+/** Where a router is (or would be) installed: { name, version, path|null, source: env|local|installed|missing, dir }.
+ *  Precedence: the env variable, then a local build, then the pinned release. */
 export function routerStatus(name) {
   const r = ROUTERS[name];
-  const dir = join(routersDir(), `${name}-${r.version}`);
+  const dir = join(routersDir(), `${name}-${r.release}`);
   if (process.env[r.env]) {
     const p = process.env[r.env];
     return { name, version: "custom", path: existsSync(p) ? p : null, source: "env", env: r.env, dir };
   }
+  const lb = r.local ? localBuild(name) : null;
+  if (lb) return { name, version: lb.version, path: lb.path, source: "local", dir: lb.dir, sha256: lb.sha256, from: lb.from,
+    release: r.release, home: r.home, license: r.license };
   const path = findExe(dir, r.exe);
-  return { name, version: r.version, path, source: path ? "installed" : "missing", dir,
+  return { name, version: r.release, path, source: path ? "installed" : "missing", dir,
     asset: (r.assets[platformKey()] || [])[0] || null, home: r.home, license: r.license };
 }
 
@@ -95,7 +123,7 @@ export async function ensureRouter(engine, { download = true } = {}) {
     return { ...st, downloaded: false };
   }
   if (st.path) return { ...st, downloaded: false };
-  if (!download) throw new Error(`${name} ${ROUTERS[name].version} is not installed (run pcb_flow_router_setup)`);
+  if (!download) throw new Error(`${name} ${ROUTERS[name].release} is not installed (run pcb_flow_router_setup)`);
   if (!pending.has(name)) pending.set(name, install(name).finally(() => pending.delete(name)));
   await pending.get(name);
   const done = routerStatus(name);
@@ -106,7 +134,7 @@ export async function ensureRouter(engine, { download = true } = {}) {
 async function install(name) {
   const r = ROUTERS[name];
   const a = r.assets[platformKey()];
-  if (!a) throw new Error(`${name} ${r.version} has no build for ${platformKey()}; set ${r.env} to a local ${r.exe} binary`);
+  if (!a) throw new Error(`${name} ${r.release} has no build for ${platformKey()}; set ${r.env} to a local ${r.exe} binary`);
   const [asset, sha] = a;
   const root = routersDir();
   mkdirSync(root, { recursive: true });
@@ -129,10 +157,53 @@ async function install(name) {
     const exe = findExe(out, r.exe);
     if (!exe) throw new Error(`${asset} does not contain ${r.exe}${EXE}`);
     if (process.platform !== "win32") chmodSync(exe, 0o755);
-    const dir = join(root, `${name}-${r.version}`);
+    const dir = join(root, `${name}-${r.release}`);
     rmSync(dir, { recursive: true, force: true });
     renameSync(out, dir);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+}
+
+/** Version a Freerouting CLI build reports on start, or null. Bounded to 60 s. The free-router fork keeps the
+ *  release version (another version would make it re-save the shared freerouting.json and drop its router
+ *  settings) and adds a marker: "Freerouting CLI v2.6.0 (build-date: ...) free-router fork fr.1" -> "2.6.0-fr.1". */
+export function probeVersion(exe) {
+  const p = spawnSync(exe, ["--help", "--gui.enabled=false", "--usage_and_diagnostic_data.disable_analytics=true"],
+    { encoding: "utf-8", timeout: 60 * 1000, killSignal: "SIGKILL", windowsHide: true,
+      env: { ...process.env, FREEROUTING__USAGE_AND_DIAGNOSTIC_DATA__DISABLE_ANALYTICS: "true",
+        FREEROUTING__USER_DATA_PATH: routerUserData() } });
+  const m = ((p.stdout || "") + (p.stderr || "")).match(/Freerouting CLI v(\S+)[^\r\n]*?(?:free-router fork (\S+))?\s*$/m);
+  return m ? (m[2] ? `${m[1]}-${m[2]}` : m[1]) : null;
+}
+
+/** Install a local build of a router (copied, with version and SHA256 in local.json); it then replaces the release. */
+export function installLocal(name, exe) {
+  const r = ROUTERS[name];
+  if (!r?.local) throw new Error(`${name} has no local build slot (${Object.keys(ROUTERS).filter((n) => ROUTERS[n].local).join(" | ")})`);
+  if (!existsSync(exe)) throw new Error(`${exe} does not exist`);
+  const version = probeVersion(exe);
+  if (!version) throw new Error(`${exe} did not report a Freerouting CLI version (is it freerouting-cli?)`);
+  const sha256 = createHash("sha256").update(readFileSync(exe)).digest("hex");
+  const root = routersDir();
+  mkdirSync(root, { recursive: true });
+  const tmp = join(root, `.tmp-${name}-local-${process.pid}-${Date.now()}`);
+  mkdirSync(tmp, { recursive: true });
+  try {
+    copyFileSync(exe, join(tmp, r.exe + EXE));
+    if (process.platform !== "win32") chmodSync(join(tmp, r.exe + EXE), 0o755);
+    writeFileSync(join(tmp, "local.json"), JSON.stringify({ version, sha256, from: exe, installed: new Date().toISOString() }, null, 2) + "\n");
+    const dir = join(root, `${name}-local`);
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(tmp, dir);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  return routerStatus(name);
+}
+
+/** Remove a local build; the pinned release is used again. */
+export function removeLocal(name) {
+  rmSync(join(routersDir(), `${name}-local`), { recursive: true, force: true });
+  return routerStatus(name);
 }
