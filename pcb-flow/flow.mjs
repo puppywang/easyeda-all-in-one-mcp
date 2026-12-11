@@ -656,10 +656,13 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
     async metrics() {
       const t = await run("read_tracks.js");
       const len = (l) => Math.hypot(l[4] - l[2], l[5] - l[3]);
+      // Arc length = |sweep| x radius; radius from the chord and the sweep.
+      const arcLen = (x) => { const th = Math.abs(x[6]) * Math.PI / 180; return th * len(x) / (2 * Math.sin(th / 2)); };
       const byLayer = {}, byWidth = {};
       for (const l of t.lines) { byLayer[l[1]] = (byLayer[l[1]] || 0) + len(l); byWidth[l[6]] = (byWidth[l[6]] || 0) + 1; }
+      for (const x of t.arcs || []) { byLayer[x[1]] = (byLayer[x[1]] || 0) + arcLen(x); byWidth[x[7]] = (byWidth[x[7]] || 0) + 1; }
       const mm = (mil) => +(mil / 39.37).toFixed(1);
-      return { segments: t.lines.length, totalMm: mm(Object.values(byLayer).reduce((a, b) => a + b, 0)),
+      return { segments: t.lines.length, arcs: (t.arcs || []).length, totalMm: mm(Object.values(byLayer).reduce((a, b) => a + b, 0)),
         perLayerMm: Object.fromEntries(Object.entries(byLayer).map(([k, v]) => [k, mm(v)])), widthsMil: byWidth,
         vias: t.vias.length, viasByNet: t.vias.reduce((m, v) => ((m[v[0]] = (m[v[0]] || 0) + 1), m), {}) };
     },
