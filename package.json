@@ -1,6 +1,6 @@
 {
   "name": "easyeda-all-in-one-mcp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "All-in-one MCP server for EasyEDA Pro (schema, PCB setup, SA placer + Freerouting flow, and LCSC order-backed inventory).",
   "type": "module",
   "license": "MIT",

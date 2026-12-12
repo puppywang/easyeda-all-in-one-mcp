@@ -5,11 +5,16 @@
 import WebSocket from "ws";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { checkFab, fabSnapshot } from "./fab-check.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { netClassColor, normalizeColor, setupNetClasses } from "./net-classes.mjs";
+import { classifyNoConnect } from "./nc-report.mjs";
+import { makeWireJobs } from "./wire-jobs.mjs";
 import { makeFlow } from "../pcb-flow/flow.mjs";
 import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
@@ -339,7 +344,8 @@ async function edaModifyMerged(namespace, primitiveId, props) {
 }
 
 // ---------- MCP server ----------
-const server = new McpServer({ name: "easyeda-all-in-one-mcp", version: "0.6.0" });
+const packageInfo = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"));
+const server = new McpServer({ name: packageInfo.name, version: packageInfo.version });
 
 // Generic escape hatch: any of the ~700 eda.* methods.
 server.registerTool(
@@ -559,15 +565,19 @@ server.registerTool("sch_get_pins", { title: "Get a component's pins", descripti
   }
 );
 
-// NC audit: which pins carry a no-connect mark, and which are still bare (no wire, no NC).
-server.registerTool("sch_nc_audit", { title: "Audit no-connect (NC) marks", description: "Reads pin.noConnected across all components. Returns pins WITH an NC mark, and a count, per component. (Read-only: placing/removing NC marks is a UI-only action; this verifies them.)", inputSchema: {} },
+// NC audit groups all symbol units by their physical reference.
+server.registerTool("sch_nc_audit", { title: "Audit no-connect (NC) marks", description: "Reads pin.noConnected across all components. Returns pins WITH an NC mark, and a count, per component. (This audit does not change marks.)", inputSchema: {} },
   async () => {
     const src = `async () => { const r=window._EXTAPI_ROOT_; try {
-      const all=await r.sch_PrimitiveComponent.getAll(); const parts=(Array.isArray(all)?all:[]).filter(c=>c.componentType==='part');
-      const withNC={}; let total=0;
-      for(const c of parts){ const pins=await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId);
-        const nc=(Array.isArray(pins)?pins:[]).filter(p=>p.noConnected).map(p=>(p.pinNumber??p.number));
-        if(nc.length){ const key=c.designator+(c.designator==='U1'?(c.subPartName||'').replace('FT4232HL-Reel',''):''); withNC[key]=nc; total+=nc.length; }
+      const parts=(await r.sch_PrimitiveComponent.getAll()).filter(c=>c.componentType==='part');
+      const withNC=Object.create(null); let total=0;
+      for(const c of parts){
+        const pins=await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId);
+        const nc=pins.filter(p=>p.noConnected ?? p.getState_NoConnected?.()).map(p=>p.pinNumber??p.number);
+        if(nc.length){
+          (withNC[c.designator] ??= []).push(...nc);
+          total+=nc.length;
+        }
       }
       return {__ok:true,result:{ncPinCount: total, ncByComponent: withNC}};
     } catch(e){ return {__error:e.name+": "+e.message}; } }`;
@@ -612,16 +622,25 @@ server.registerTool("sch_save", {
   return text({ saved: res === true });
 });
 
+const wireJobs = makeWireJobs(cdpEval);
+const wireResult = result => ({ ...text(result), ...(result.state === "done" && !result.errors?.length ? {} : { isError: true }) });
+
+server.registerTool("sch_wire_batch_status", {
+  title: "Read schematic wire job status without starting any operation",
+  description: "Read a job in the same editor tab. Missing means unknown outcome. Inspect the schematic before any new submission.",
+  inputSchema: { jobId: z.string().regex(/^[a-f0-9]{64}$/), waitMs: z.number().int().min(0).max(45000).optional() },
+}, async ({ jobId, waitMs }) => wireResult(await wireJobs.status(jobId, waitMs)));
+
 server.registerTool("sch_wire_batch", {
   title: "Batch create wires + net flags/ports with orientation & 2D overlap guard",
-  description: "Validate wire segments have zero distinct-net intersections, auto-orient leftward ports (rotation=180) and flags, suppress duplicate wire net text by default (showWireNet=false), and avoid 2D bounding-box collisions with nearby pins, wires, and other labels.",
+  description: "Create wires and labels with overlap checks in a polled job. Identical requests on this page reuse the outcome. Supply a fresh batchId only for intentional new work after checking existing wires. On timeout query sch_wire_batch_status with jobId. Do not switch pages while pending.",
   inputSchema: {
     items: z.array(z.object({
       px: z.number(),
       py: z.number(),
       ex: z.number(),
       ey: z.number(),
-      net: z.string(),
+      net: z.string().min(1),
       kind: z.enum(["ground", "power", "port"]).optional(),
       rotation: z.number().optional(),
       mirror: z.boolean().optional(),
@@ -629,16 +648,23 @@ server.registerTool("sch_wire_batch", {
     })),
     showWireNet: z.boolean().optional(),
     avoidOverlaps: z.boolean().optional(),
+    batchId: z.string().min(1).max(128).optional(),
+    waitMs: z.number().int().min(0).max(45000).optional(),
   },
-}, async ({ items, showWireNet = false, avoidOverlaps = true }) => {
+}, async ({ items, showWireNet = false, avoidOverlaps = true, batchId, waitMs }) => {
   const normalized = items.map(it => ({
     ...it,
     kind: it.kind || (it.net === "GND" ? "ground" : (/^[+-]\d|^VCORE$|^VBUS|^VDD|^VCC|^IGN_/.test(it.net) ? "power" : "port")),
     showWireNet: it.showWireNet ?? showWireNet,
   }));
-  const src = `async () => {
-    const r = window._EXTAPI_ROOT_;
-    if (!r) return { __error: "no _EXTAPI_ROOT_" };
+  const src = `async (r, job, target) => {
+    const guard = async () => {
+      const doc = await r.dmt_SelectControl.getCurrentDocumentInfo();
+      if (doc?.uuid !== target.pageUuid || doc.parentProjectUuid !== target.projectUuid || doc.documentType !== 1)
+        throw new Error("Active schematic changed; inspect the recorded progress before continuing");
+    };
+    const progress = Object.assign(job.flags, target, { total: ${items.length}, completed: [], current: null });
+    await guard();
     const rawItems = ${JSON.stringify(normalized)};
     const avoidOverlaps = ${JSON.stringify(avoidOverlaps)};
     const round = (v) => Math.round(v * 100) / 100;
@@ -673,20 +699,21 @@ server.registerTool("sch_wire_batch", {
     const occupiedBoxes = [];
     const wireBoxes = [];
     const pinBoxes = [];
-    const existingComps = await r.sch_PrimitiveComponent.getAll().catch(() => []);
+    const existingComps = await r.sch_PrimitiveComponent.getAll();
+    if (!Array.isArray(existingComps)) throw new Error("Cannot read component occupancy");
     for (const c of existingComps) {
-      const ctype = c.getState_ComponentType?.() || "";
-      const cid = c.getState_PrimitiveId?.();
-      if (!cid) continue;
+      const ctype = c.getState_ComponentType?.() ?? c.componentType;
+      const cid = c.getState_PrimitiveId?.() ?? c.primitiveId;
+      if (!cid) throw new Error("Missing component ID");
       if (ctype === "netport" || ctype === "netflag") {
-        const cx = round(c.getState_X?.() ?? 0), cy = round(c.getState_Y?.() ?? 0);
-        const rot = ((c.getState_Rotation?.() ?? 0) % 360 + 360) % 360;
-        const cnet = c.getState_Net?.() || "";
+        const cx = round(c.getState_X?.() ?? c.x), cy = round(c.getState_Y?.() ?? c.y);
+        const rot = ((c.getState_Rotation?.() ?? c.rotation ?? 0) % 360 + 360) % 360;
+        const cnet = c.getState_Net?.() ?? c.net ?? "";
         const isGnd = ctype === "netflag" && (cnet === "GND" || /gnd|ground/i.test(c.getState_Component?.()?.name || ""));
         occupiedBoxes.push(symbolBox(ctype === "netport" ? "port" : (isGnd ? "ground" : "power"), cnet, cx, cy, rot));
         continue;
       }
-      const pins = await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(cid).catch(() => []);
+      const pins = await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(cid);
       if (pins.length) {
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
         for (const p of pins) {
@@ -700,20 +727,24 @@ server.registerTool("sch_wire_batch", {
         }
       }
     }
-    const existingWires = await r.sch_PrimitiveWire.getAll().catch(() => []);
+    const existingWires = await r.sch_PrimitiveWire.getAll();
+    if (!Array.isArray(existingWires)) throw new Error("Cannot read wire occupancy");
     for (const w of existingWires) {
-      const rawLine = w.getState_Line?.();
-      const line = Array.isArray(rawLine) && Array.isArray(rawLine[0]) ? rawLine.flat() : rawLine;
-      const wnet = w.getState_Net?.() || "__EXISTING__";
-      if (!Array.isArray(line)) continue;
-      const step = line.length % 4 === 0 ? 4 : 2;
-      for (let i = 0; i + 3 < line.length; i += step) {
-        const [x1, y1, x2, y2] = [line[i], line[i + 1], line[i + 2], line[i + 3]];
-        wireBoxes.push({ x1: Math.min(x1, x2) - 2, x2: Math.max(x1, x2) + 2, y1: Math.min(y1, y2) - 2, y2: Math.max(y1, y2) + 2, net: wnet });
-        const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
-        for (let s = 0; s <= steps; s++) {
-          const k = ptKey(x1 + ((x2 - x1) * s) / steps, y1 + ((y2 - y1) * s) / steps);
-          if (!segPts.has(k)) segPts.set(k, wnet);
+      const rawLine = w.getState_Line?.() ?? w.line;
+      const wnet = w.getState_Net?.() || w.net || "__EXISTING__";
+      if (!Array.isArray(rawLine) || !rawLine.length) throw new Error("Cannot read wire geometry");
+      for (const line of Array.isArray(rawLine[0]) ? rawLine : [rawLine]) {
+        if (line.length < 4 || line.length % 2 || !line.every(Number.isFinite)) throw new Error("Invalid wire polyline");
+        // Flat merged wires encode independent endpoint pairs. Never bridge unrelated segments.
+        const stride = line.length % 4 === 0 ? 4 : 2;
+        for (let i = 0; i + 3 < line.length; i += stride) {
+          const [x1, y1, x2, y2] = [line[i], line[i + 1], line[i + 2], line[i + 3]];
+          wireBoxes.push({ x1: Math.min(x1, x2) - 2, x2: Math.max(x1, x2) + 2, y1: Math.min(y1, y2) - 2, y2: Math.max(y1, y2) + 2, net: wnet });
+          const steps = Math.max(1, Math.round(Math.hypot(x2 - x1, y2 - y1) / 5));
+          for (let s = 0; s <= steps; s++) {
+            const k = ptKey(x1 + ((x2 - x1) * s) / steps, y1 + ((y2 - y1) * s) / steps);
+            if (!segPts.has(k)) segPts.set(k, wnet);
+          }
         }
       }
     }
@@ -810,7 +841,7 @@ server.registerTool("sch_wire_batch", {
       return -dy > Math.abs(dx) ? 180 : 0;
     };
 
-    const errors = [];
+    const errors = progress.errors = [];
     let adjustedCount = 0;
     const batchStart = occupiedBoxes.length;
     // Place compact signal ports first so tall power/ground flags cleanly step past them
@@ -871,25 +902,37 @@ server.registerTool("sch_wire_batch", {
         }
       }
 
+      const step = progress.current = { idx: i, net: it.net, segments: 0, stage: "wire", x: chosen.ex, y: chosen.ey };
       try {
         for (let k = 0; k + 1 < chosen.poly.length; k++) {
           const [x1, y1] = chosen.poly[k], [x2, y2] = chosen.poly[k + 1];
           if (Math.hypot(x2 - x1, y2 - y1) < 1e-6) continue;
-          if (it.showWireNet) await r.sch_PrimitiveWire.create([x1, y1, x2, y2], it.net);
-          else await r.sch_PrimitiveWire.create([x1, y1, x2, y2]);
+          await guard();
+          const args = [[x1, y1, x2, y2]];
+          if (it.showWireNet) args.push(it.net);
+          if (!await r.sch_PrimitiveWire.create(...args)) throw new Error("No wire returned");
+          step.segments++;
         }
         recordPoly(chosen.poly, it.net);
         occupiedBoxes.push(chosen.box);
         if (futureWireBoxes[i]) futureWireBoxes[i].done = true;
-        const mirror = Boolean(it.mirror);
-        if (it.kind === "ground") await r.sch_PrimitiveComponent.createNetFlag("Ground", it.net, chosen.ex, chosen.ey, chosen.rot, mirror);
-        else if (it.kind === "power") await r.sch_PrimitiveComponent.createNetFlag("Power", it.net, chosen.ex, chosen.ey, chosen.rot, mirror);
-        else await r.sch_PrimitiveComponent.createNetPort("BI", it.net, chosen.ex, chosen.ey, chosen.rot, mirror);
-      } catch (e) { errors.push({ idx: i, net: it.net, error: e?.message || String(e) }); }
+        step.stage = "label";
+        await guard();
+        const args = [it.net, chosen.ex, chosen.ey, chosen.rot, Boolean(it.mirror)];
+        const label = it.kind === "port" ? await r.sch_PrimitiveComponent.createNetPort("BI", ...args)
+          : await r.sch_PrimitiveComponent.createNetFlag(it.kind === "ground" ? "Ground" : "Power", ...args);
+        if (!label) throw new Error("No net label returned");
+        progress.completed.push(i);
+        progress.current = null;
+      } catch (e) {
+        errors.push({ ...step, error: e?.message || String(e) });
+        throw e; // A segment can already exist. Stop before further writes.
+      }
     }
-    return { __ok: true, result: { created: rawItems.length - errors.length, adjustedCount, placedBoxes: occupiedBoxes.length - batchStart, errors } };
+    await guard();
+    return { created: progress.completed.length, adjustedCount, placedBoxes: occupiedBoxes.length - batchStart, errors };
   }`;
-  return text(unwrap(await cdpEval(src, "sch")));
+  return wireResult(await wireJobs.submit({ items: normalized, avoidOverlaps }, batchId, src, waitMs));
 });
 
 server.registerTool("sch_connect_pins", {
@@ -1377,7 +1420,7 @@ server.registerTool("pcb_net_summary", { title: "PCB net summary (connectivity g
 // no PCB import needed. Operates on the ACTIVE schematic page.
 server.registerTool("sch_build_netlist", {
   title: "Build schematic netlist from primitives (replaces broken getNetlist)",
-  description: "Reconstruct connectivity WITHOUT sch_Netlist.getNetlist (which hangs) or sch_Net.getAllNets (returns []). Reads wires (.net + polyline), net labels/ports/flags (components with .net + coord) and pins, union-finds coincident coordinates, and merges same-named nets globally. Returns { summary, nets: {net:[designator.pin]}, localNets: unnamed-but-wired pin groups, floatingPins: isolated pins }. Set includePins=false for counts only. Open the schematic page first (works on the active doc).",
+  description: "Reconstruct schematic connectivity from wires, flags and pins. floatingPins retains all unnamed singleton pins. ncPins are intentionally isolated, unresolvedPins have no NC mark, ncConflicts have an NC mark plus a wire or a connection. includePins=false omits lists.",
   inputSchema: { includePins: z.boolean().optional().describe("include full pin lists (default true); false = counts only") },
 },
   async ({ includePins }) => {
@@ -1388,28 +1431,55 @@ server.registerTool("sch_build_netlist", {
       const makeSet=(a)=>{ if(!(a in parent)) parent[a]=a; };
       const find=(a)=>{ while(parent[a]!==a){ parent[a]=parent[parent[a]]; a=parent[a]; } return a; };
       const union=(a,b)=>{ makeSet(a); makeSet(b); parent[find(a)]=find(b); };
-      const wires=await r.sch_PrimitiveWire.getAll(); const W=Array.isArray(wires)?wires:[];
-      const wireNetAt=[];
-      for(const w of W){ const L=w.line||[]; const ks=[]; for(let i=0;i+1<L.length;i+=2) ks.push(key(L[i],L[i+1])); ks.forEach(makeSet); for(let i=1;i<ks.length;i++) union(ks[0],ks[i]); if(w.net && ks.length) wireNetAt.push({k:ks[0],net:w.net}); }
-      const comps=await r.sch_PrimitiveComponent.getAll(); const C=Array.isArray(comps)?comps:[];
+      const W=await r.sch_PrimitiveWire.getAll();
+      const C=await r.sch_PrimitiveComponent.getAll();
+      if(!Array.isArray(W) || !Array.isArray(C)) throw new Error("Unreadable schematic primitives");
+      const wireNetAt=[], wirePoints=new Set();
+      for(const w of W){
+        const raw=w.line ?? w.getState_Line?.(), net=w.net ?? w.getState_Net?.();
+        if (!Array.isArray(raw) || !raw.length) throw new Error("Missing wire geometry");
+        for (const line of Array.isArray(raw[0]) ? raw : [raw]) {
+          if (line.length < 4 || line.length % 2 || !line.every(Number.isFinite)) throw new Error("Invalid wire polyline");
+          const start=key(line[0],line[1]);
+          for(let i=0;i<line.length;i+=2) {
+            const k=key(line[i],line[i+1]);
+            wirePoints.add(k);
+            union(start,k);
+          }
+          if(net) wireNetAt.push({k:start, net});
+        }
+      }
       const pinsAt=[], labelAt=[];
       for(const c of C){
-        if(c.componentType==='part'){ const pins=await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId); for(const p of (Array.isArray(pins)?pins:[])){ const k=key(p.x,p.y); makeSet(k); pinsAt.push({k, pin:(c.designator||'?')+'.'+(p.pinNumber??p.number)}); } }
+        if(c.componentType==='part'){
+          const pins=await r.sch_PrimitiveComponent.getAllPinsByPrimitiveId(c.primitiveId);
+          if(!Array.isArray(pins)) throw new Error("Cannot read pins for " + c.designator);
+          for(const p of pins) {
+            const k=key(p.x,p.y);
+            makeSet(k);
+            pinsAt.push({k, nc:Boolean(p.noConnected ?? p.getState_NoConnected?.()), pin:(c.designator||'?')+'.'+(p.pinNumber??p.number)});
+          }
+        }
         else if(c.net){ const k=key(c.x,c.y); makeSet(k); labelAt.push({k,net:c.net}); }
       }
       const groupNet={};
       const addNet=(k,net)=>{ const rt=find(k); (groupNet[rt]=groupNet[rt]||[]).push(net); };
       for(const w of wireNetAt) addNet(w.k,w.net);
       for(const l of labelAt) addNet(l.k,l.net);
-      const netPins={}, unnamedByRoot={};
+      const netPins=Object.create(null), unnamedByRoot={};
       for(const it of pinsAt){ const rt=find(it.k); const nets=groupNet[rt]; if(nets && nets.length){ for(const n of new Set(nets)) (netPins[n]=netPins[n]||new Set()).add(it.pin); } else { (unnamedByRoot[rt]=unnamedByRoot[rt]||new Set()).add(it.pin); } }
-      const nets={}; for(const n of Object.keys(netPins)) nets[n]=[...netPins[n]].sort();
+      const nets=Object.create(null); for(const n of Object.keys(netPins)) nets[n]=[...netPins[n]].sort();
       const localNets=[], floatingPins=[];
       for(const rt of Object.keys(unnamedByRoot)){ const arr=[...unnamedByRoot[rt]].sort(); if(arr.length>=2) localNets.push(arr); else floatingPins.push(arr[0]); }
       const netNames=Object.keys(nets).sort((a,b)=>nets[b].length-nets[a].length);
-      const byNet={}; for(const n of netNames) byNet[n]= ${withPins} ? nets[n] : nets[n].length;
+      const byNet=Object.create(null); for(const n of netNames) byNet[n]= ${withPins} ? nets[n] : nets[n].length;
       const summary={ nets:netNames.length, pinsTotal:pinsAt.length, wires:W.length, netLabels:labelAt.length, localNets:localNets.length, floatingPins:floatingPins.length };
-      const result={ summary, nets:byNet, localNets: ${withPins} ? localNets : localNets.map(a=>a.length), floatingPins };
+      const result={ summary, nets:byNet, localNets: ${withPins} ? localNets : localNets.map(a=>a.length) };
+      const groups = (${classifyNoConnect.toString()})(pinsAt, find, wirePoints, floatingPins);
+      for (const [name, list] of Object.entries({floatingPins, ...groups})) {
+        summary[name]=list.length;
+        if (${withPins}) result[name]=list.sort();
+      }
       if(pinsAt.length===0 && W.length===0) result.hint="no schematic primitives found — open the schematic page first (active doc may be a PCB)";
       return {__ok:true, result};
     } catch(e){ return {__error:(e&&e.name?e.name+": ":"")+(e&&e.message?e.message:String(e))}; } }`;
@@ -1506,9 +1576,9 @@ server.registerTool("pcb_setup_board", {
     origin: z.enum(["center", "bottom_left"]).optional(),
     layers: z.number().int().optional(),
     netClasses: z.array(z.object({
-      name: z.string(),
-      nets: z.array(z.string()),
-      color: z.string().optional(),
+      name: z.string().min(1),
+      nets: z.array(z.string().min(1)),
+      color: netClassColor.optional(),
     })).optional(),
     diffPairs: z.array(z.object({
       name: z.string(),
@@ -1521,12 +1591,25 @@ server.registerTool("pcb_setup_board", {
     save: z.boolean().optional(),
   },
 }, async (cfg) => {
+  if (cfg.netClasses) {
+    if (new Set(cfg.netClasses.map(c => c.name)).size !== cfg.netClasses.length) throw new Error("Duplicate net class name");
+    cfg.netClasses = cfg.netClasses.map(c => ({ ...c, nets: [...new Set(c.nets)], color: normalizeColor(c.color) }));
+  }
   const src = `async () => {
     const r = window._EXTAPI_ROOT_;
     if (!r) return { __error: "no _EXTAPI_ROOT_" };
     const cfg = ${JSON.stringify(cfg)};
     const out = {};
     try {
+      let verifyClasses;
+      const target = cfg.netClasses?.length ? await r.dmt_SelectControl.getCurrentDocumentInfo() : null;
+      const guard = async () => {
+        const current = await r.dmt_SelectControl.getCurrentDocumentInfo();
+        if (!target?.uuid || !target.parentProjectUuid || target.documentType !== 3 || current?.documentType !== 3 ||
+            current.uuid !== target.uuid || current.parentProjectUuid !== target.parentProjectUuid)
+          throw new Error("Active PCB changed during net class setup");
+      };
+      if (cfg.netClasses?.length) await guard();
       if (cfg.layers !== undefined) {
         const okLayers = await r.pcb_Layer.setTheNumberOfCopperLayers(cfg.layers);
         out.setCopperLayersOk = okLayers;
@@ -1577,27 +1660,13 @@ server.registerTool("pcb_setup_board", {
         out.outline = { widthMm: cfg.widthMm, heightMm: cfg.heightMm, cornerRadiusMm: cfg.cornerRadiusMm || 0, x0, y0, x1, y1, removedPrev: removed, createdOutline };
       }
 
-      if (Array.isArray(cfg.netClasses)) {
-        const existingNC = (await r.pcb_Drc.getAllNetClasses().catch(() => [])) || [];
-        const ncNames = new Set(existingNC.map(c => c.netClassName || c.name || c).filter(Boolean));
-        out.netClasses = [];
-        for (const nc of cfg.netClasses) {
-          try {
-            if (!ncNames.has(nc.name)) {
-              const res = await r.pcb_Drc.createNetClass(nc.name, nc.nets, nc.color || "#4EA8DE");
-              ncNames.add(nc.name);
-              out.netClasses.push({ name: nc.name, action: "created", res, nets: nc.nets.length });
-            } else {
-              const added = [];
-              for (const n of nc.nets) {
-                const ar = await r.pcb_Drc.addNetToNetClass(nc.name, n);
-                added.push({ net: n, ok: ar });
-              }
-              out.netClasses.push({ name: nc.name, action: "updated", added });
-            }
-          } catch (e) {
-            out.netClasses.push({ name: nc.name, error: e?.message || String(e) });
-          }
+      if (cfg.netClasses?.length) {
+        verifyClasses = await (${setupNetClasses.toString()})(r.pcb_Drc, cfg.netClasses, guard);
+        Object.assign(out, await verifyClasses());
+        if (!out.netClassesVerified) {
+          out.saved = false;
+          out.error = "Net class setup failed. Inspect readback before saving or retrying.";
+          return { __ok: true, result: out };
         }
       }
 
@@ -1651,17 +1720,22 @@ server.registerTool("pcb_setup_board", {
         out.diffPairLenToleranceMm = liveTol;
       }
 
-      out.allNetClasses = await r.pcb_Drc.getAllNetClasses().catch(() => null);
+      if (!verifyClasses) out.allNetClasses = await r.pcb_Drc.getAllNetClasses().catch(() => null);
       out.allDiffPairs = await r.pcb_Drc.getAllDifferentialPairs().catch(() => null);
       if (cfg.save !== false) {
+        if (verifyClasses) await guard();
         out.saved = (await r.pcb_Document.save()) === true;
+        if (verifyClasses) Object.assign(out, await verifyClasses());
+        if (!out.saved) out.error = "PCB save failed. Check the editor before retrying.";
+        else if (out.netClassesVerified === false) out.error = "Net classes differ after saving. Check the saved PCB.";
       }
       return { __ok: true, result: out };
     } catch (e) {
       return { __error: (e?.name ? e.name + ": " : "") + (e?.message || String(e)) };
     }
   }`;
-  return text(unwrap(await cdpEval(src, "pcb")));
+  const result = unwrap(await cdpEval(src, "pcb"));
+  return { ...text(result), ...(result?.error ? { isError: true } : {}) };
 });
 
 server.registerTool("inventory_check_bom", {
@@ -1795,9 +1869,10 @@ flowTool("pcb_flow_rebuild_pours", "Rebuild all copper pours",
   {}, () => flow.rebuildPours());
 
 flowTool("pcb_flow_silk", "Auto-place silkscreen labels",
-  "Normalise designators + free top-silk strings to 0°, measure real text extents, and place each so it never covers a pad or another label " +
-  "(bottom silk as fallback for connector pin labels, see floorplan.silk.pin_label_connector).",
-  { workDir }, ({ workDir }) => flow.silk(workDir));
+  "Back up the active PCB, measure without edits, check DSN pad placement, and apply a complete silk plan. " +
+  "Returns a backup path and any body overlaps. On failure check rollback and active board before retrying.",
+  { workDir, dryRun: z.boolean().optional().describe("Preview the plan without modifying the PCB (default false)") },
+  ({ workDir, dryRun }) => flow.silk(workDir, { dryRun }));
 
 flowTool("pcb_flow_stitch", "Plan or apply connected return vias",
   "Default dryRun:true reads the actual PCB, footprint geometry, native manufacturing limits and filled planes; " +
@@ -1960,13 +2035,20 @@ flowTool("pcb_flow_native_autoroute", "Autoroute using the EasyEDA Pro built-in 
 
 server.registerTool("pcb_export_fab", {
   title: "Export PCB fabrication files (Gerber ZIP, BOM, CPL, iBOM, optional STEP)",
-  description: "Export Gerber (.zip), BOM (.csv), Pick-and-Place CPL (.csv), Interactive BOM (.html), and optional 3D STEP (.step) from the active PCB document into outDir.",
+  description: "Export native PCB files and audit PCB/BOM/CPL/paste differences. Only explicit assembly options create a separate assembly-only ZIP. Review status and exceptions before production. Raw fabrication files are kept.",
   inputSchema: {
     outDir: z.string().describe("Output directory path where exported manufacturing files will be saved."),
     prefix: z.string().optional().describe("Filename prefix (default 'PCB_Fab')."),
     includeStep: z.boolean().optional().describe("Also export 3D STEP model (best-effort, default false)."),
+    assembly: z.object({
+      dnp: z.array(z.string().min(1)).describe("All unpopulated references. Must equal PCB minus BOM, use [] if none."),
+      manual: z.array(z.string().min(1)).optional().describe("Hand-soldered parts in BOM. Exclude from paste and CPL only."),
+    }).strict().optional(),
   },
-}, async ({ outDir, prefix = "PCB_Fab", includeStep = false }) => {
+}, async ({ outDir, prefix = "PCB_Fab", includeStep = false, assembly }) => {
+  const initial = await fabSnapshot(cdpEval, Boolean(assembly));
+  const sources = {};
+  const slot = JSON.stringify("__easyedaFab_" + randomUUID());
   const safePrefix = String(prefix || "PCB_Fab").replace(/[^\w.-]+/g, "_");
   const jobs = [
     { kind: "gerber", filename: `${safePrefix}_Gerber.zip`, expr: `m.getGerberFile(${JSON.stringify(safePrefix + "_Gerber")})` },
@@ -1992,16 +2074,25 @@ server.registerTool("pcb_export_fab", {
   const errors = [];
   for (const j of jobs) {
     const stageSrc = `async () => {
-      const m = window._EXTAPI_ROOT_?.pcb_ManufactureData;
+      const r = window._EXTAPI_ROOT_;
+      const guard = async () => {
+        const doc = await r.dmt_SelectControl.getCurrentDocumentInfo();
+        const expected = ${JSON.stringify(initial.identity)};
+        if (doc?.documentType !== 3 || doc.uuid !== expected.documentUuid || doc.parentProjectUuid !== expected.projectUuid)
+          throw new Error("Active PCB changed during export");
+      };
+      await guard();
+      const m = r?.pcb_ManufactureData;
       if (!m) return { __error: "pcb_ManufactureData unavailable" };
       const f = await ${j.expr};
+      await guard();
       if (!f || typeof f.arrayBuffer !== "function") return { __error: "empty or null File returned" };
       const bytes = new Uint8Array(await f.arrayBuffer());
       if (bytes.length <= ${FAB_CHUNK_BYTES}) {
         const enc = ${encodeSliceJs};
         return { __ok: true, result: { size: bytes.length, b64: enc(bytes, 0, bytes.length), origName: f.name || "" } };
       }
-      window.__easyedaFabTmp = bytes;
+      window[${slot}] = bytes;
       return { __ok: true, result: { size: bytes.length, chunked: true, origName: f.name || "" } };
     }`;
     try {
@@ -2018,7 +2109,7 @@ server.registerTool("pcb_export_fab", {
           for (let offset = 0; offset < res.size; offset += FAB_CHUNK_BYTES) {
             const end = Math.min(offset + FAB_CHUNK_BYTES, res.size);
             const pullSrc = `async () => {
-              const bytes = window.__easyedaFabTmp;
+              const bytes = window[${slot}];
               if (!bytes) return { __error: "missing __easyedaFabTmp" };
               const enc = ${encodeSliceJs};
               return { __ok: true, result: { b64: enc(bytes, ${offset}, ${end}) } };
@@ -2029,7 +2120,7 @@ server.registerTool("pcb_export_fab", {
             chunkCount++;
           }
         } finally {
-          await cdpEval(`async () => { delete window.__easyedaFabTmp; return { __ok: true, result: true }; }`, "pcb").catch(() => {});
+          await cdpEval(`async () => { delete window[${slot}]; return { __ok: true, result: true }; }`, "pcb").catch(() => {});
         }
         buf = Buffer.concat(parts);
         if (buf.length !== res.size) {
@@ -2042,14 +2133,27 @@ server.registerTool("pcb_export_fab", {
         }
         buf = Buffer.from(res.b64, "base64");
       }
+      if (buf.length !== res.size) throw new Error("Export size mismatch");
       const outPath = join(outDir, j.filename);
       writeFileSync(outPath, buf);
+      if (["bom", "cpl", "gerber"].includes(j.kind))
+        sources[j.kind] = { path: outPath, sha256: createHash("sha256").update(buf).digest("hex") };
       written.push({ kind: j.kind, name: j.filename, path: outPath, size: buf.length, ...(chunkCount ? { chunks: chunkCount } : {}) });
     } catch (e) {
       errors.push({ kind: j.kind, error: e?.message || String(e) });
     }
   }
-  return text({ outDir, files: written, errors });
+  let audit;
+  try {
+    const after = await fabSnapshot(cdpEval, Boolean(assembly), initial.identity);
+    if (assembly && initial.fingerprint.sha256 !== after.fingerprint.sha256) throw new Error("PCB changed during export");
+    audit = await checkFab(sources, outDir, safePrefix, assembly);
+  } catch (e) {
+    audit = { status: "blocked", error: e.message };
+  }
+  const failed = assembly && audit.status !== "derived";
+  if (failed) errors.push({ kind: "assembly", error: audit.error });
+  return { ...text({ outDir, files: written, errors, audit }), ...(failed ? { isError: true } : {}) };
 });
 
 server.registerTool("pcb_order_jlc", {

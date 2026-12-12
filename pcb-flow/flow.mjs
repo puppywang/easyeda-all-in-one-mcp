@@ -544,17 +544,30 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
       return { pours: want, filled: info.poured.length, fills: info.poured.map((p) => p.nFills) };
     },
 
-    async silk(dir) {
+    async silk(dir, { dryRun = false } = {}) {
       await ensureFloorplan(dir);
+      const before = await snapshotDocument(dir, "silk", true, spec(dir).target);
       const labels = await run("silk_measure.js");
       writeFileSync(w(dir, "labels.json"), JSON.stringify(labels, null, 1));
       await flow.readBoard(dir);
       const { text } = await run("export_dsn.js");
       writeFileSync(w(dir, "silk_raw.dsn"), text);
       await py(dir, "silk_placer.py", [w(dir, "labels.json"), w(dir, "board.json"), w(dir, "silk_raw.dsn"), w(dir, "silk_plan.json"), join(dir, "floorplan.json")]);
-      const plan = JSON.parse(readFileSync(w(dir, "silk_plan.json"), "utf-8"));
-      const applied = await run("silk_apply.js", { plan });
-      return { placed: plan.filter((p) => !p.failed).length, failed: plan.filter((p) => p.failed).map((p) => p.text), applied };
+      const planFile = w(dir, "silk_plan.json");
+      const plan = JSON.parse(readFileSync(planFile, "utf-8"));
+      const failed = plan.filter(p => p.failed).map(p => p.text);
+      const current = await run("snapshot_document.js", { withSource: true, expected: before.identity });
+      if (before.fingerprint.sha256 !== current.fingerprint.sha256) throw new Error("PCB changed while planning silk. No silk changed.");
+      const summary = { dryRun, planned: plan.length - failed.length, planFile, failed, backup: before.backup,
+        overBody: plan.filter(p => p.overBody > 0).map(p => ({ text: p.text, areaMil2: p.overBody })) };
+      if (dryRun) return { ...summary, placed: 0, applied: [] };
+      if (failed.length) throw new Error("No silk changed. Cannot place: " + failed.join(", "));
+      try {
+        const applied = await run("silk_apply.js", { plan, labels: labels.labels, expected: before.identity });
+        return { ...summary, placed: applied.length, applied };
+      } catch (e) {
+        throw new Error(`${e.message} PCB source backup: ${before.backup.file}`);
+      }
     },
 
     async stitch(dir, options = {}) {

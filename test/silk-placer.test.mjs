@@ -2,6 +2,8 @@
 // put and are kept clear by the designators; one that covers a pad is moved off it. Needs Python (PYTHON or
 // `python` on PATH), skipped otherwise; files go to a temp dir that is removed afterwards.
 import { test, after } from "node:test";
+import { runInNewContext } from "node:vm";
+import { makeFlow } from "../pcb-flow/flow.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -131,4 +133,49 @@ test("non-centred rounded board: real pad positions, bottom designators on botto
     assert.ok(x >= 12 && y >= 12, `C9 outside the board: ${JSON.stringify(c9)}`);
     if (x < R && y < R) assert.ok(Math.hypot(x - R, y - R) <= R - 12 + 0.5, `C9 in the rounded-off corner: ${JSON.stringify(c9)}`);
   }
+});
+
+test("silk preview, bad DSN and a change after planning leave real quarter-turn labels untouched", { skip: !havePython }, async () => {
+  const doc = { documentType: 3, uuid: "pcb", parentProjectUuid: "p" };
+  const label = { key: "Designator", primitiveId: "a", parentPrimitiveId: "c1", value: "U1",
+    x: 100, y: 200, rotation: 90, valueVisible: true, alignMode: 3 };
+  const snapshot = structuredClone(label);
+  let raw = dsn, version = 0, edited = false;
+  const r = {
+    dmt_SelectControl: { getCurrentDocumentInfo: async () => doc },
+    dmt_Pcb: { getCurrentPcbInfo: async () => doc },
+    sys_FileManager: { getDocumentSource: async () => '{"type":"DOCHEAD"}||{"docType":"PCB","uuid":"pcb"}|\n' + version },
+    pcb_PrimitiveComponent: {
+      getAll: async () => [{ primitiveId: "c1", designator: "U1", layer: 1, x: 0, y: 0, rotation: 0 }],
+      getAllPinsByPrimitiveId: async () => [{ padNumber: "1", x: 0, y: 0 }],
+    },
+    pcb_PrimitiveAttribute: {
+      getAll: async () => [label], get: async () => label,
+      modify: async (_, change) => { edited = true; Object.assign(label, change); return true; },
+    },
+    pcb_PrimitiveString: { getAll: async () => [] },
+    pcb_Primitive: { getPrimitivesBBox: async ([id]) => {
+      if (id === "c1") return bb(-30, -30, 30, 30);
+      const { x, y, rotation } = label;
+      return bb(x, y, x + (rotation ? 20 : 40), y + (rotation ? 40 : 20));
+    } },
+    pcb_ManufactureData: { getDsnFile: async () => ({ text: async () => raw }) },
+  };
+  const context = { window: { _EXTAPI_ROOT_: r }, crypto: globalThis.crypto, TextEncoder };
+  const flow = makeFlow({ evalFn: async src => JSON.parse(JSON.stringify(await runInNewContext("(" + src + ")()", context))) });
+  writeFileSync(join(dir, "floorplan.json"), JSON.stringify({ board_half: 600 }));
+  const preview = await flow.silk(dir, { dryRun: true });
+  assert.deepEqual([preview.placed, preview.planned], [0, 1]);
+  const [p] = JSON.parse(readFileSync(preview.planFile, "utf8"));
+  assert.equal(p.box[2] - p.box[0], 40);
+  assert.equal(p.box[3] - p.box[1], 20);
+  raw = dsn.replace("(pin pA", "(pin ps99");
+  await assert.rejects(flow.silk(dir), /ps99/);
+  r.pcb_ManufactureData.getDsnFile = async () => ({ text: async () => { version++; return dsn; } });
+  await assert.rejects(flow.silk(dir), /PCB changed/);
+  assert.equal(edited, false);
+  assert.deepEqual(label, snapshot);
+  r.pcb_ManufactureData.getDsnFile = async () => ({ text: async () => dsn });
+  assert.equal((await flow.silk(dir)).placed, 1);
+  assert.equal(label.rotation, 0);
 });

@@ -23,15 +23,23 @@ const backgroundHint = (s) => (s && s.visibility === "hidden"
 // evalFn(src): evaluates the source of an async function in the editor page and returns its value.
 export function makePageJobs(evalFn) {
   // callSrc: source of an async function (r, job) => value; r is window._EXTAPI_ROOT_, job holds operation flags. Returns { joined }.
-  async function startPageJob(key, callSrc) {
+  async function startPageJob(key, callSrc, { wireDigest = null } = {}) {
     return unwrap(await evalFn(`async () => {
       const r = window._EXTAPI_ROOT_;
       if (!r) return { __error: "no _EXTAPI_ROOT_ (open an EasyEDA editor doc)" };
       const jobs = (window.__mcpJobs ||= {});
       let job = jobs[${JSON.stringify(key)}];
+      const wireDigest = ${JSON.stringify(wireDigest)};
+      if (wireDigest) {
+        if (job && job.wireDigest !== wireDigest) return { __error: "Wire batch rejected: batchId already used for other items" };
+        if (job) return { __ok: true, result: { joined: true } };
+        if (Object.values(jobs).some(j => j.wireDigest && j.state === 'pending')) {
+          return { __error: "Wire batch rejected: another batch is still running in this tab" };
+        }
+      }
       const joined = !!job && job.state === "pending" && (${JSON.stringify(key.startsWith("import:"))} || Date.now() - job.t0 < ${JOB_STALE_MS});
       if (!joined) {
-        job = jobs[${JSON.stringify(key)}] = { state: "pending", t0: Date.now(), flags: {} };
+        job = jobs[${JSON.stringify(key)}] = { state: "pending", t0: Date.now(), flags: {}, wireDigest };
         const fn = (${callSrc});
         Promise.resolve().then(() => fn(r, job)).then((v) => {
           try { job.value = v === undefined ? null : JSON.parse(JSON.stringify(v)); } catch { job.value = String(v); }

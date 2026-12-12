@@ -5,6 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
@@ -70,13 +71,14 @@ try {
   });
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
   assert.equal(init.serverInfo.name, "easyeda-all-in-one-mcp");
-  assert.equal(init.serverInfo.version, "0.6.0");
+  const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
+  assert.equal(init.serverInfo.version, manifest.version);
   console.log(`[PASS] initialize: ${init.serverInfo.name} v${init.serverInfo.version}`);
 
   const { tools } = await rpc("tools/list");
   const names = new Set(tools.map((t) => t.name));
   for (const required of [
-    "pcb_setup_board", "sch_update_to_pcb", "sch_wire_batch",
+    "pcb_setup_board", "sch_update_to_pcb", "sch_wire_batch", "sch_wire_batch_status",
     "sch_run_drc", "sch_save", "lib_inspect_pinout",
     "inventory_check", "inventory_search", "inventory_check_bom", "inventory_sync",
     "pcb_flow_read_board", "pcb_flow_place_optimize", "pcb_flow_autoroute", "pcb_flow_pours",
@@ -84,7 +86,7 @@ try {
   ]) {
     assert.ok(names.has(required), `Missing required tool: ${required}`);
   }
-  assert.ok(tools.length >= 42, `Expected >= 42 tools, got ${tools.length}`);
+  assert.ok(tools.length >= 59, `Expected >= 59 tools, got ${tools.length}`);
   console.log(`[PASS] tools/list: ${tools.length} tools verified`);
 
   const chk = await callTool("inventory_check", { lcsc: "C2765186" });
