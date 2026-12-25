@@ -151,13 +151,16 @@ export async function captureSnapshot(fetchPage, { origin, pageSize = 50, maxPag
     requestedPageSize: pageSize, pages, firstPageRecheck };
 }
 
-export async function captureFromChrome({ bridge, profileId, tabId, pageSize = 50, maxPages = 200 }) {
+export async function captureFromChrome({ bridge, profileId, tabId, pageSize = 50, maxPages = 200, signal }) {
   if (!bridge || !profileId || !Number.isSafeInteger(tabId) || tabId < 0) {
     throw new CaptureError("EXPLICIT_TAB_REQUIRED", "Provide a bridge entry, profile ID and shared tab ID.");
   }
   const client = new Client({ name: "lcsc-inventory-collector", version: "1" });
   let session, snapshot, failure;
   const cleanup = { focusDisabled: false, detached: false };
+  const checkCanceled = () => {
+    if (signal?.aborted) throw new CaptureError("REFRESH_CANCELED", "Canceled before import.");
+  };
   const call = async (name, args, timeout = 30000) => {
     const response = await client.callTool({ name, arguments: args }, undefined, { timeout });
     if (response.isError || typeof response.content?.[0]?.text !== "string") {
@@ -168,19 +171,23 @@ export async function captureFromChrome({ bridge, profileId, tabId, pageSize = 5
   const cdp = (method, params, timeout = 25000) =>
     call("send_cdp", { session_id: session, method, params, timeout_ms: timeout }, timeout + 5000);
   try {
+    checkCanceled();
     await client.connect(new StdioClientTransport({
       command: process.execPath, args: ["--v8-pool-size=1", resolve(bridge)], stderr: "ignore",
     }));
+    checkCanceled();
     const { tabs } = await call("list_tabs", { profile_id: profileId });
     const tab = tabs?.find(value => value.tab_id === tabId);
     if (!tab || !URL.canParse(tab.url) || !SHOP_ORIGINS.has(new URL(tab.url).origin)) {
       throw new CaptureError("SHOP_TAB_REQUIRED", "The explicit tab must be a shared HTTPS LCSC shop/member tab.");
     }
     const origin = new URL(tab.url).origin;
+    checkCanceled();
     const attached = await call("attach_tab", { profile_id: profileId, tab_id: tabId, ttl_seconds: 120, network: false });
     session = attached.session_id;
     await cdp("Emulation.setFocusEmulationEnabled", { enabled: true }, 5000);
     snapshot = await captureSnapshot(async page => {
+      checkCanceled();
       const expression = "(" + collectOrderPage.toString() + ")(" +
         JSON.stringify({ expectedOrigin: origin, page, pageSize, timeoutMs: 15000 }) + ")";
       const result = await cdp("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout: 20000 });

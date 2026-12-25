@@ -81,12 +81,13 @@ try {
     "pcb_setup_board", "sch_update_to_pcb", "sch_wire_batch", "sch_wire_batch_status",
     "sch_run_drc", "sch_save", "lib_inspect_pinout",
     "inventory_check", "inventory_search", "inventory_check_bom", "inventory_sync",
+    "inventory_status", "inventory_refresh_from_chrome", "inventory_import_snapshot",
     "pcb_flow_read_board", "pcb_flow_place_optimize", "pcb_flow_autoroute", "pcb_flow_pours",
-    "pcb_export_fab", "pcb_order_jlc",
+    "pcb_export_fab", "pcb_export_ibom", "pcb_order_jlc",
   ]) {
     assert.ok(names.has(required), `Missing required tool: ${required}`);
   }
-  assert.ok(tools.length >= 59, `Expected >= 59 tools, got ${tools.length}`);
+  assert.ok(tools.length >= 62, `Expected >= 62 tools, got ${tools.length}`);
   console.log(`[PASS] tools/list: ${tools.length} tools verified`);
 
   const chk = await callTool("inventory_check", { lcsc: "C2765186" });

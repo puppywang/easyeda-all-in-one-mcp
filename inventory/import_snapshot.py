@@ -85,8 +85,9 @@ def normalize_order(value):
         for field in ["productModel", "encapStandard", "brandName", "catalogName", "productName", "stockUnit", "breviaryImageUrl"]:
             if item[field] is not None and not isinstance(item[field], str):
                 fail("INVALID_ORDER", "A descriptive item field must be a string.")
-        if not isinstance(item["productCode"], str) or not re.fullmatch(r"C[0-9]+", item["productCode"]):
-            fail("PRODUCT_CODE_MISSING", "Every item needs an LCSC productCode.")
+        # Real shop histories include both C- and D-prefixed items, including older shipments.
+        if not isinstance(item["productCode"], str) or not re.fullmatch(r"[CD][0-9]+", item["productCode"]):
+            fail("PRODUCT_CODE_MISSING", "Expected an LCSC productCode with C or D followed by digits.")
         # An explicit finalNumber=0 must not fall back to a positive purchaseNumber.
         qty = item["finalNumber"]
         if qty is None or qty == "":
@@ -231,22 +232,29 @@ def prepare(snapshot, inventory_path):
 
 
 def import_snapshot(snapshot_path, inventory_path, mode="validate", expected_sha=None, replace_file=os.replace):
-    snapshot_path, inventory_path = Path(snapshot_path).resolve(), Path(inventory_path).resolve()
+    with Path(snapshot_path).open("rb") as stream:
+        return import_stream(stream, inventory_path, mode, expected_sha, replace_file)
+
+
+def import_stream(stream, inventory_path, mode="validate", expected_sha=None, replace_file=os.replace):
+    """Both file imports and browser refreshes use the same validation and publication path."""
+    inventory_path = Path(inventory_path).resolve()
     if mode not in {"validate", "publish"}:
         fail("MODE_INVALID", "Choose validate or publish.")
-    if snapshot_path.stat().st_size > MAX_SNAPSHOT_BYTES:
+    snapshot_bytes = stream.read(MAX_SNAPSHOT_BYTES + 1)
+    if len(snapshot_bytes) > MAX_SNAPSHOT_BYTES:
         fail("SNAPSHOT_TOO_LARGE", "Snapshot is larger than the bounded import size.")
     directory = inventory_path.parent
     reserved = {"orders_raw.json", "boxes.json", "inventory.html", "inventory-refresh.json"}
-    if inventory_path.name in reserved or inventory_path.suffix.lower() != ".json":
+    if inventory_path.name.lower() in reserved or inventory_path.suffix.lower() != ".json":
         fail("INVENTORY_PATH_INVALID", "Inventory filename conflicts with a companion output.")
-    snapshot_bytes = snapshot_path.read_bytes()
     try:
         snapshot = json.loads(snapshot_bytes.decode("utf-8"))
     except (ValueError, UnicodeError):
         fail("JSON_UNREADABLE", "The snapshot is not a readable JSON document.")
     orders, inventory, boxes, inventory_bytes, result = prepare(snapshot, inventory_path)
     result = {**result, "ok": True, "mode": mode, "inventoryPath": str(inventory_path),
+              "inventoryHtmlUri": (directory / "inventory.html").as_uri(),
               "snapshotSha256": hashlib.sha256(snapshot_bytes).hexdigest()}
     if mode == "validate":
         return result
@@ -324,13 +332,18 @@ def import_snapshot(snapshot_path, inventory_path, mode="validate", expected_sha
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--snapshot")
+    source.add_argument("--snapshot-stdin", action="store_true")
     parser.add_argument("--inventory", required=True)
     parser.add_argument("--mode", choices=["validate", "publish"], default="validate")
     parser.add_argument("--expected-sha256")
     args = parser.parse_args()
     try:
-        result = import_snapshot(args.snapshot, args.inventory, args.mode, args.expected_sha256)
+        if args.snapshot_stdin:
+            result = import_stream(sys.stdin.buffer, args.inventory, args.mode, args.expected_sha256)
+        else:
+            result = import_snapshot(args.snapshot, args.inventory, args.mode, args.expected_sha256)
     except SnapshotError as error:
         print(json.dumps({"ok": False, "error": {"code": error.code, "message": str(error)}}))
         return 2

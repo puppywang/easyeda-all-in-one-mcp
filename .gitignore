@@ -14,6 +14,11 @@ inventory/orders_raw.json
 inventory/inventory.json
 inventory/boxes.json
 inventory/inventory.html
+inventory/inventory-refresh.json
+inventory/inventory-backups/
+inventory/.inventory-import.lock
+inventory/.inventory-stage-*/
+inventory/.lcsc-capture-*.tmp
 
 # Large binary toolchains (fetch separately or set FREEROUTING_JAR)
 pcb-flow/*.jar

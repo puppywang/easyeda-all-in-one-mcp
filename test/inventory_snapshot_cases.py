@@ -110,6 +110,12 @@ class SnapshotCases(unittest.TestCase):
         value["cookies"] = "synthetic-forbidden-field"
         self.assert_error("SNAPSHOT_SCHEMA_INVALID", lambda: validate_snapshot(value))
 
+    def test_shop_sku_prefixes_and_malformed_codes(self):
+        orders, _, _ = validate_snapshot(snapshot([order(1, code="D12345"), order(2, code="C12345")]))
+        self.assertEqual([o["items"][0]["productCode"] for o in orders], ["D12345", "C12345"])
+        for code in [None, "D", "C12X", "d123", "X123", "D123\n", "C1/../D1"]:
+            self.assert_error("PRODUCT_CODE_MISSING", lambda: validate_snapshot(snapshot([order(1, code=code)])))
+
     def test_validation_writes_nothing(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

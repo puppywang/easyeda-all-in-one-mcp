@@ -2,12 +2,36 @@
 
 本模块把个人立创商城订单汇总为按 LCSC 料号和发货订单组织的库存索引。库存数量沿用订单累计模型，不包含用户取料消耗；新快照保留原始订单归档与每件器件的订单来源。
 
-## 两层入口
+## 查看本地库存页
+
+调用 `inventory_status` 可查看器件种数、总件数、更新时间和 `inventoryHtmlUri`。已有书签仍指向 `LCSC_INVENTORY` 同目录的 `inventory.html`。直接打开就能搜索料号、型号、封装和 SO 盒号，也可按数量排序。页面打开时同步完成，刷新一次即可看到新数据。查库存无需启动 MCP 或登录商城，加载商品图片和访问商城链接需要网络。尚未生成页面时，状态工具返回的链接为 `null`。
+
+## 从已共享的 Chrome 标签页同步
+
+在服务进程设置 `LCSC_INVENTORY` 为私人库存 JSON 路径，`EASYEDA_CHROME_TABS_MCP` 为 chrome-tabs 的本地服务入口。显式共享已登录的商城标签页。使用 chrome-tabs 的 `list_profiles` 与 `list_tabs` 确认对应的 `profile_id` 和 `tab_id`。以下示例中的两个 ID 需要替换。
+
+```json
+{
+  "name": "inventory_refresh_from_chrome",
+  "arguments": {
+    "profileId": "SHARED_PROFILE_ID",
+    "tabId": 123,
+    "mode": "publish"
+  }
+}
+```
+
+- 省略 `mode` 或使用 `"validate"` 只预览订单和器件统计，不改文件。返回的 `inventoryHtmlUri` 是本地目标位置，当前页面的实际状态由 `inventory_status` 提供。
+- `"publish"` 在同一次调用中完成读取、校验、备份和发布。只在已获授权更新库存时使用。订单从内存经标准输入进入本地导入器，无需保留独立快照。工具结果只返回汇总、路径和校验信息。
+- 采集前记录库存 SHA。期间库存发生变化时停止发布。可传入可选参数 `expectedInventorySha256`，值为上一次预览的 `currentInventorySha256`，从而在本地库存已变化时提前停止。每次调用都会重新读商城，若需发布同一份固定快照，请用下方分步流程。
+- 共享页登录失效时在原浏览器中重新登录。连接失败、订单缺页或旧订单缺失时保留原库存。每次成功发布都会备份旧页面和数据文件。避免同时运行旧版同步脚本。
+
+## 分步采集与导入
 
 - **受限浏览器 collector**：`capture_from_chrome.mjs` 使用用户明确共享、已登录的商城标签页，只读查询固定订单列表接口。登录态由浏览器的 `credentials: "include"` 使用，不读取或导出 Cookie、localStorage、授权请求头，也不保存登录凭据。
 - **纯数据 MCP 导入**：`inventory_import_snapshot` 校验 collector 生成的完整快照，默认只验证。显式 `mode: "publish"` 才发布到配置的 `LCSC_INVENTORY` 及同目录的配套文件。
 
-collector 先作为可复用脚本提供。真实商城页面的登录与 CORS 兼容性需要实测；模拟测试通过不等于已完成线上验收。是否再提供一体化 `inventory_refresh_from_chrome` MCP 入口，应在这项实测后决定。无需让 agent 每次重新编写分页循环。
+已在共享的 `www.szlcsc.com` 登录页完成真实多页采集与全量校验。其他允许的页面来源需按实际登录状态和跨域策略验证。
 
 ## 采集流程
 
@@ -94,6 +118,7 @@ python inventory/import_snapshot.py \
 - 输入版本为 `lcsc-orders-from-chrome/v1`；来源只能是上述页面及固定 GET 接口。
 - 捕获过程不得超过 30 分钟，完成时间不得超过 24 小时。
 - 所有分页、首尾首页复核、订单唯一性、数量和描述字段均有效。
+- 料号支持商城订单中出现的 C 或 D 加数字。无法识别的料号会中止整次导入，避免漏掉器件。
 - 当前明确处理 `already_send` 和 `canceled` 两种状态：取消订单保留在原始归档，但不计入库存。新状态先报告 `UNRECOGNIZED_ORDER_STATUS`，避免把未知状态直接算作现货。
 - `unreceivedOrders` 单独报告尚未确认到货的订单数量；数量仍是现有模块的订单累计口径。
 - 每个旧的非取消订单都必须出现在新快照中。有现有库存却缺少旧订单归档时，返回 `HISTORY_BASELINE_REQUIRED`。

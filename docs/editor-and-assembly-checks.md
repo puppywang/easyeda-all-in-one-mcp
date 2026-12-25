@@ -1,6 +1,6 @@
 # 编辑器操作和装配文件核对
 
-适用于本仓库源码启动的 MCP。在已有进程中更新源码后，重新连接并确认工具列表里有 `sch_wire_batch_status`，且 `pcb_export_fab` 有 `assembly` 参数。丝印规划和导出核对使用 Python 3.10 以上版本的标准库，解释器由 `PYTHON` 指定，默认用 `python`。
+适用于本仓库源码启动的 MCP。在已有进程中更新源码后，重新连接并确认工具列表里有 `sch_wire_batch_status` 和 `pcb_export_ibom`，且 `pcb_export_fab` 有 `assembly` / `ibom` / `includeGerber` 参数。丝印规划和导出核对使用 Python 3.10 以上版本的标准库，解释器由 `PYTHON` 指定，默认用 `python`。
 
 ## 批量接线超时后查进度
 
@@ -56,6 +56,27 @@
 默认 `dryRun: false` 会重新计算计划并应用。仅处理可确定锚点和水平尺寸的文字。新版 DSN 按每个放置实例解析圆、矩形和多行多边形，支持先镜像再旋转的背面器件，并用编辑器焊盘中心逐一核对。旧版无 placement 的 DSN 沿用绝对坐标。解析失败、焊盘不符、存在未放置标签或设计指纹变化时停止写入。
 
 写入后检查位置、旋转和实际边界框。中途出错时按相反顺序恢复已触及的文字。若文档切换或恢复未能确认，检查错误中列出的图元和源文件备份。CDP 超时后先查看实际状态。完成后仍需检查实际丝印并重新跑 DRC。
+
+## 轻量离线 2D 交互式 BOM（`pcb_export_ibom`）
+
+EasyEDA Pro 原生 `getInteractiveBomFile()` 会内嵌所有器件的 ASCII STEP/OBJ 3D 模型和约 25 MB WebAssembly 引擎，实测一块 75 器件 4 层板输出高达 **`92,801,822 B`（88.5 MiB / 92.8 MB）**，且经 CDP 分块导出耗时约 24 s（355 块）。本仓库自研零依赖的 `src/ibom-lite.mjs` 只读取 2D 几何（板框、焊盘、孔、丝印、可选走线/过孔），并自动修复含孔 `ELLIPSE/OVAL` 焊盘 `pad[1]` 误返回 mm 的接口怪癖，同一块板子实测仅 **`112,809 B`（110.2 KB）**，缩小 **823 倍**，离线秒开。
+
+单独生成（无需导出 Gerber）：
+
+```json
+{
+  "outDir": "fab/rev2",
+  "prefix": "Rev2",
+  "dnp": ["U6"],
+  "includeTracks": true,
+  "includeSilk": true
+}
+```
+
+嘉立创直通打板推荐直接走 `pcb_order_jlc`（无需导出 Gerber），手焊清单用 `pcb_export_ibom`。`pcb_export_fab` 新增两个可选参数：
+
+- `ibom`：`"lite"`（默认，输出 `<150 KB` 离线 2D HTML）｜`"native"`（回退立创原生 90+ MB 3D/WASM HTML）｜`"none"`（不导出 iBOM）。
+- `includeGerber`：`true`（默认）｜`false`（未传 `assembly` 时跳过 Gerber，仅导出所需文件，此时 `audit.status` 为 `"skipped"`）。
 
 ## 先核对，再派生装配文件
 

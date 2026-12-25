@@ -201,7 +201,7 @@ test("actual export keeps original bytes, filters in a separate ZIP, and blocks 
   const files = JSON.parse(python(fileCases, "--fixture"));
   const outDir = mkdtempSync(join(tmpdir(), "eda-fab-"));
   const file = k => async () => new Blob([Buffer.from(files[k], "base64")]);
-  const args = { outDir, assembly: { dnp: ["R2"] } };
+  const args = { outDir, ibom: "native", assembly: { dnp: ["R2"] } };
   r.dmt_SelectControl.getCurrentDocumentInfo = async () => pcb;
   r.dmt_Pcb = { getCurrentPcbInfo: async () => pcb };
   let version = 0;
@@ -209,7 +209,7 @@ test("actual export keeps original bytes, filters in a separate ZIP, and blocks 
   const m = r.pcb_ManufactureData = { getGerberFile: file("gerber"), getBomFile: file("bom"), getPickAndPlaceFile: file("cpl"),
     getInteractiveBomFile: async () => new Blob(["x".repeat(300000)]) };
   try {
-    const raw = await call("pcb_export_fab", { outDir });
+    const raw = await call("pcb_export_fab", { outDir, ibom: "native" });
     assert.equal(raw.audit.status, "review", JSON.stringify(raw));
     assert.equal(raw.audit.bundle, undefined);
     assert.equal(raw.files.find(f => f.kind === "ibom").chunks, 2);

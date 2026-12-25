@@ -15,7 +15,7 @@ test("pure snapshot parser and publisher pass the Python regression cases", () =
     env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
   });
   assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
-  assert.match(result.stderr, /Ran 18 tests/);
+  assert.match(result.stderr, /Ran 19 tests/);
 });
 
 test("MCP snapshot import defaults to validation and publishes only with the matching baseline", { timeout: 20000 }, async () => {

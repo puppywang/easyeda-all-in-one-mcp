@@ -15,9 +15,10 @@
 ```text
 ┌──────────────────────┐   stdio JSON-RPC   ┌─────────────────────────────────────┐
 │ Claude Code / Codex  │ ◄────────────────► │      easyeda-all-in-one-mcp         │
-│ Antigravity / Client │     (59 tools)     │  ├─ src/index.js (eda.* 封装 & 防护) │
-└──────────────────────┘                    │  ├─ inventory/   (立创订单 & 现货库) │
-                                            │  └─ pcb-flow/    (SA布局 + 布线引擎) │
+│ Antigravity / Client │     (62 tools)     │  ├─ src/index.js     (eda.* 封装 & 防护) │
+└──────────────────────┘                    │  ├─ src/ibom-lite.mjs (轻量 2D 离线 iBOM) │
+                                            │  ├─ inventory/       (立创订单 & 现货库) │
+                                            │  └─ pcb-flow/        (SA布局 + 布线引擎) │
                                             └─────────┬─────────────────┬─────────┘
                                       CDP WebSocket   │                 │ chrome-tabs
                                    (--remote-debug)   ▼                 ▼ (共享标签页)
@@ -29,7 +30,7 @@
 
 针对原生接口与传统桥接方案在实际画板中的痛点做了工程化加固：
 1. **双通道零插件直连**：支持 `--remote-debugging-port=9222` CDP 与无调试端口的 `chrome-tabs` 共享标签页直连网页主世界 `eda.*` API，免除 8787 WS 单端口抢占问题。连接目标页后先启用 CDP `Emulation.setFocusEmulationEnabled`，让隐藏标签页的 SDK 回调正常推进；不会调用 `Page.bringToFront` 或移动用户标签页。关闭、续租或异常断开时先关闭焦点模拟，再断开连接；若启用失败，尚未发送 SDK 请求。
-2. **个人库存协同选型**：`inventory_search` / `inventory_check_bom` 支持电子参数单位归一化（如 `22R ↔ 22Ω`、`4.7k ↔ 4.7kΩ`、`100nF ↔ 0.1uF`），优先复用手头已有元器件与标注 `SO` 发货盒号。新增受限 Chrome 页内订单 collector 与 `inventory_import_snapshot` 纯数据验证/发布层：复用共享页登录态、不导出 Cookie，拒绝缺页或重复订单，备份后发布；真实商城 CORS/登录兼容性待最终实测。旧 `inventory_sync` 静态 Cookie 路径保留兼容。流程见 [库存模块说明](inventory/README.md)。
+2. **个人库存协同选型**。用 `inventory_refresh_from_chrome` 从已共享、已登录的商城页同步订单，无需导出 Cookie。默认只预览，发布时先备份，再更新原目录的 `inventory.html` 和库存数据。`inventory_status` 可直接返回库存页链接。`inventory_search` 和 `inventory_check_bom` 支持电子参数单位归一化（如 `22R ↔ 22Ω`、`4.7k ↔ 4.7kΩ`、`100nF ↔ 0.1uF`），可按 SO 发货盒号查找器件。详见[库存模块说明](inventory/README.md)。
 3. **原理图防坑与批处理**：
    - `lib_inspect_pinout`：在线解包 `.elibu` 符号 ZIP 并通过二极管三角形图元方向自动识别阴/阳极脚位，符号里没有三角形时按引脚名（`+`/`-`、`A`/`K`、`Anode`/`Cathode`）判定，`diodeHint.source` 注明依据；
    - `sch_wire_batch`、`sch_connect_pins` & `sch_draw_section`：支持正交点对点直连、共享电源/地轨（双遍同网去重 + T 型交汇拆分）、显式 `rotation`/`mirror` 与朝左 `NetPort` 自动 `180°` 正字排布、`showWireNet` 控制、步长为 `4` 的合并导线包围盒防重影/邻脚碰撞预检，兼顾“零短路”与“人类可读的模块化图纸”；
@@ -37,7 +38,8 @@
    - `sch_delete` 的 `primitiveId` 支持单个字符串或非空字符串数组，例如 `{"kind":"wire","primitiveId":["wire-a","wire-b"]}`。同类 ID 数组交给一次原生 SDK 删除调用，减少逐个删除导致的反复重算；`component` 也用于网络旗标与端口。作用范围是当前激活的原理图页。导线必须使用 `getAll()` / `getState_PrimitiveId()` 返回的聚合 `WIRE` ID；文档源中的 `LINE` ID 只用于独立验收，不能作为此接口的删除 ID。`Runtime.evaluate` 超时不会取消页面内仍运行的异步任务；需要先核对原任务是否已结束及剩余几何，再决定后续操作，不能重放可能已执行的删除。
    - `sch_update_to_pcb`：自动触发 `importChanges` 并点击「确认导入信息 → 应用修改」模态弹窗，完成无头转 PCB 与保存。打开 PCB 和导入都在页面里作为后台任务运行，由服务端短轮询等待（每步默认最多 45 s，`openTimeoutMs` 可调）。新工程第一次打开 PCB 可能要几十秒，超时时返回“仍在进行”的明确说明，编辑器继续加载；再次调用会接上同一个任务，不会重复打开或重复导入。`open_document` 同样如此。
 4. **4 层 PCB 一键配置与引擎 Layout**：新增 `pcb_setup_board` 一键配置铜层数、Layer 11 倒角板框、网络类、差分对及 V4.1 差分对长度容差激活（`overwriteCurrentRuleConfiguration`）；`pcb-flow` 包含 `apply_place.js` 按位号优先对齐防同封装互换、`dsn_prep.py` 无网络 NPTH/槽孔焊盘安全外扩、`silk_placer.py` 动态读取 DSN 边界中心供丝印避让，回流过孔采用实际编辑器坐标、封装/孔/铜/真实铺铜几何校验的 `stitch-*` 计划与执行器，以及内置的 Freerouting 2.6 自动布线（首次使用自动下载并校验，DSN 中声明电源/地平面），支持 4 层内电层铺铜、缝合过孔、严格 DRC 与截图导出。
-5. **出图即下单（嘉立创免费打板）**：`pcb_export_fab` 一键导出 Gerber / BOM / 贴片坐标（CPL）/ 分块交互式 iBOM；`pcb_order_jlc` 再调用 EasyEDA Pro 原生 `pcb_ManufactureData` 生成三条直通链接——**嘉立创 PCB 下单**（自动带上当前板的生产数据，可使用嘉立创每月免费打样券，以嘉立创活动规则为准）、**嘉立创 SMT 贴片**（BOM + 坐标导入）、**立创商城 BOM 配单**。传 `openPcbOrder: true` 时直接在编辑器里弹出原生下单页；提交订单与付款仍由用户本人在嘉立创页面确认。典型顺序：`pcb_flow_drc_gate`（通过）→ `pcb_flow_save` → `pcb_export_fab` → `pcb_order_jlc`。
+5. **自研超轻量离线 2D 交互式 BOM（`pcb_export_ibom`，体积压缩 ~800×）**：EasyEDA Pro 原生 `getInteractiveBomFile()` 会把所有器件的原始 ASCII STEP/OBJ 3D 模型与 25 MB WebAssembly 渲染引擎全塞进单个 HTML（实测 75 器件 4 层板高达 **92.8 MB**，经 CDP 需分 355 块拉取且浏览器打开慢）。自研 `src/ibom-lite.mjs` 零第三方依赖，单次提取 2D 焊盘/板框/钻孔/丝印/走线并自动修复含孔 `ELLIPSE/OVAL` 焊盘的 mm/mil 混用怪癖；同一块 75 器件板子实测仅 **`110.2 KB`**（缩小 **823 倍**），毫秒级生成、零外链离线秒开。内置 `正面 F / 双面 FB / 背面 B`（背面自动水平镜像）、滚轮缩放与拖拽、`备料/已焊` 打卡（`localStorage` 按板名+哈希持久化）、搜索与 `隐藏已焊 / 仅 DNP / 合并或逐颗` 过滤、点击复制 LCSC 编号、双向联动高亮与焊盘网络浮窗、亮/暗主题与快捷键（`R`/`F`/`B`/`↑↓`/`Space`）。
+6. **免导 Gerber 直通嘉立创打板（`pcb_order_jlc`）与按需归档**：嘉立创直通打板无需手动导出或上传 Gerber，直接调用 `pcb_order_jlc` 生成三条原生直通链接——**嘉立创 PCB 下单**（自动带上当前板的生产数据，可使用嘉立创每月免费打样券，以嘉立创活动规则为准）、**嘉立创 SMT 贴片**（BOM + 坐标导入）、**立创商城 BOM 配单**；传 `openPcbOrder: true` 时直接在编辑器里弹出原生下单页，提交订单与付款仍由用户本人在嘉立创页面确认。典型顺序：`pcb_flow_drc_gate`（通过）→ `pcb_flow_save` → `pcb_order_jlc`（+ 可选 `pcb_export_ibom` 生成轻量手焊清单）。仅在归档、外部板厂或钢网 DNP 审计时调用 `pcb_export_fab`（默认使用 `ibom: "lite"`，可选 `ibom: "native" | "none"` 与 `includeGerber: false`）。
 
 ---
 
@@ -105,15 +107,15 @@ npm install
 
 ---
 
-## 3. MCP 工具一览（59 Tools）
+## 3. MCP 工具一览（62 Tools）
 
 | 分类 | 工具名 | 核心能力 |
 |---|---|---|
 | **工程与底层反射** | `project_info`, `project_create`, `open_document`, `eda_call`, `eda_list_api` | 新建/查询工程、切换文档、覆盖 ~700+ 原生 `eda.*` API |
 | **器件库与极性审计** | `lib_search`, `lib_get_by_lcsc`, `lib_inspect_pinout` | 搜库、查描述、实时解包 `.elibu` 获取引脚坐标及二极管阴/阳极方向 |
 | **原理图构建与检验** | `sch_place_component`, `sch_get_components`, `sch_get_pins`, `sch_modify_component`, `sch_create_wire`, `sch_create_net_flag`, `sch_create_net_port`, `sch_wire_batch`, `sch_wire_batch_status`, `sch_connect_pins`, `sch_draw_section`, `sch_delete`, `sch_nc_audit`, `sch_build_netlist`, `sch_run_drc`, `sch_save`, `sch_update_to_pcb` | 安全合并改参、分区框架绘制、共享母线与正交直连、全线段防碰撞批量连线、图元重构网表、结构化 DRC、无头转 PCB |
-| **个人库存管理** | `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_import_snapshot`, `inventory_sync` | 现货数量/盒号查询、单位归一化模糊搜料、BOM 覆盖率标注、完整快照验证与发布、旧订单同步 |
-| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_clear_routing`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_import_routing`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_drc_gate`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_optimize`, `pcb_flow_verify_moves`, `pcb_flow_accept_rules`, `pcb_flow_apply_moves`, `pcb_export_fab`, `pcb_order_jlc` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）与布局优化（搜索后用 Freerouting 多种子实测验证）、V4.1 内电层铺铜、过孔与丝印、Gerber/BOM/CPL/iBOM 分块导出、**一键直通嘉立创打板/SMT/立创商城配单** |
+| **个人库存管理** | `inventory_status`, `inventory_refresh_from_chrome`, `inventory_check`, `inventory_search`, `inventory_check_bom`, `inventory_import_snapshot`, `inventory_sync` | 本地库存页和更新时间、共享商城页同步、数量与盒号、单位归一化、BOM 覆盖率、完整快照导入、旧版同步 |
+| **PCB 配置与流式引擎** | `pcb_setup_board`, `pcb_modify_component`, `pcb_net_summary`, `pcb_flow_read_board`, `pcb_flow_place_optimize`, `pcb_flow_apply_placement`, `pcb_flow_clear_routing`, `pcb_flow_router_setup`, `pcb_flow_route_dsn`, `pcb_flow_autoroute`, `pcb_flow_import_routing`, `pcb_flow_native_autoroute`, `pcb_flow_explore`, `pcb_flow_pours`, `pcb_flow_rebuild_pours`, `pcb_flow_silk`, `pcb_flow_stitch`, `pcb_flow_drc`, `pcb_flow_drc_gate`, `pcb_flow_metrics`, `pcb_flow_snapshot`, `pcb_flow_save`, `pcb_flow_analyze`, `pcb_flow_optimize`, `pcb_flow_verify_moves`, `pcb_flow_accept_rules`, `pcb_flow_apply_moves`, `pcb_export_ibom`, `pcb_export_fab`, `pcb_order_jlc` | 2/4/6 层与板框/网络类/差分对一键配置、矩形/隔离带 SA 布局、内置 Freerouting 2.6（按需下载）/ 立创EDA原生双引擎自动布线、free-router 可布性反馈（带归因的问题、经 what-if 验证的移动建议、可持久化布局规则、轮次对比）与布局优化（搜索后用 Freerouting 多种子实测验证）、V4.1 内电层铺铜、过孔与丝印、**`<150 KB` 轻量离线 2D iBOM**、Gerber/BOM/CPL 导出与审计、**一键直通嘉立创打板/SMT/立创商城配单** |
 
 ---
 
@@ -127,7 +129,7 @@ npm run test:case1
 ```
 
 - **预期输出**：
-  - `initialize` 返回 `easyeda-all-in-one-mcp v0.7.0`，`tools/list` 返回 59 个工具，包含 `sch_wire_batch_status`、`pcb_export_fab` 和 `pcb_order_jlc`。
+  - `tools/list` 返回 62 个工具，包含 `inventory_status`、`inventory_refresh_from_chrome`、`sch_wire_batch_status`、`pcb_export_ibom`、`pcb_export_fab` 和 `pcb_order_jlc`。
   - `inventory_search("0603 22R")` 命中 `C22356629`、`inventory_search("0402 4.7k")` 命中 `C25900`、`inventory_search("0603 0.1uF")` 命中 `C6119867`；
   - `inventory_check_bom` 正确标注 3 件拥有 / 1 件缺货，以 `CASE 1 ALL PASSED.`（exit `0`）退出。
 
@@ -164,6 +166,7 @@ npm run test:case3
 | G3 | `.elibu` 符号引脚/极性解析与全线段防碰撞批量连线 | **已完成** | `lib_inspect_pinout` + `sch_wire_batch`（Case 2 & Case 3） |
 | G4 | 图元级网表重建、结构化 DRC 与带弹窗自动确认的无头转 PCB | **已完成** | `sch_build_netlist` + `sch_run_drc` + `sch_update_to_pcb` |
 | G5 | 4 层叠层 / 板框 / 网络类 / 差分对配置及矩形板 `pcb-flow` | **已完成** | `pcb_setup_board` + `pcb_flow_*`（Case 2 经 Freerouting 2.1.0（当时版本）59.1 s 完成 4 层全网布线、`Inner1/Inner2` 铺铜、严格 DRC `0` 错误并保存；同时支持立创原生引擎备选） |
+| G6 | 超轻量离线 2D 交互式 BOM 与免导 Gerber 直通嘉立创下单 | **已完成** | `pcb_export_ibom` + `pcb_order_jlc`（单测 `test/ibom-lite.test.mjs`；真实 75 器件 4 层板实测 `92.8 MB → 110.2 KB`，缩小 823×） |
 
 ---
 

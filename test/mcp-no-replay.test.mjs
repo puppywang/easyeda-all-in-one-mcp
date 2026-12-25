@@ -35,7 +35,16 @@ test("stdio tools expose the DRC gate and CPU budget; an ambiguous page error is
     const place = list.tools.find(t => t.name === "sch_place_component");
     assert.ok(place.inputSchema.properties.rotation);
     assert.ok(place.inputSchema.properties.mirror);
-    const result = await client.callTool({ name: "eda_call", arguments: { namespace: "pcb_PrimitiveLine", method: "create", args: [] } });
+    const checkArrayItems = (schema, path) => {
+      if (!schema || typeof schema !== "object") return;
+      if (Array.isArray(schema)) { schema.forEach((v, i) => checkArrayItems(v, `${path}[${i}]`)); return; }
+      if (schema.type === "array") {
+        assert.ok(schema.items && typeof schema.items === "object" && Object.keys(schema.items).length > 0, `${path} array schema must declare non-empty items`);
+      }
+      for (const [k, v] of Object.entries(schema)) checkArrayItems(v, `${path}.${k}`);
+    };
+    for (const tool of list.tools) checkArrayItems(tool.inputSchema, tool.name);
+    const result = await client.callTool({ name: "eda_call", arguments: { namespace: "pcb_PrimitiveLine", method: "create", args: [1, "x", true, null, { a: 1 }, [2, "y"]] } });
     assert.match(result.content[0].text, /exception after writing/);
     const log = JSON.parse(readFileSync(state, "utf8")).log;
     assert.equal(log.filter(e => e.name === "send_cdp" && e.args.method === "Runtime.evaluate").length, 1);

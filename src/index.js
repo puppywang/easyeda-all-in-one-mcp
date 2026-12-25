@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { checkFab, fabSnapshot } from "./fab-check.mjs";
+import { exportLiteIbom } from "./ibom-lite.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -20,6 +21,7 @@ import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
 import { makeSchematicUpdater } from "./schematic-update.mjs";
 import { placeSchematicComponent } from "./schematic-place.mjs";
+import { registerInventoryRefresh } from "../inventory/tools.mjs";
 const sharedTab = process.env.EASYEDA_CHROME_TABS_MCP ? sharedEditor(process.env.EASYEDA_CHROME_TABS_MCP) : null;
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -348,6 +350,15 @@ const packageInfo = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "ut
 const server = new McpServer({ name: packageInfo.name, version: packageInfo.version });
 
 // Generic escape hatch: any of the ~700 eda.* methods.
+const edaCallArgLeaf = () => z.union([z.string(), z.number(), z.boolean(), z.null(), z.record(z.any())]);
+const edaCallArg = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.null(),
+  z.record(z.any()),
+  z.array(edaCallArgLeaf()),
+]);
 server.registerTool(
   "eda_call",
   {
@@ -359,7 +370,7 @@ server.registerTool(
     inputSchema: {
       namespace: z.string().describe('e.g. "sch_PrimitiveComponent", "dmt_Project", "pcb_Net"'),
       method: z.string().describe('e.g. "getAll", "create", "getCurrentProjectInfo"'),
-      args: z.array(z.any()).optional().describe("positional args array (default [])"),
+      args: z.array(edaCallArg).optional().describe("positional args array (default [])"),
     },
   },
   async ({ namespace, method, args }) => text(await edaCall(namespace, method, args || []))
@@ -1516,7 +1527,7 @@ server.registerTool("inventory_search", {
 
 server.registerTool("inventory_sync", {
   title: "Sync LCSC order history into owned-parts inventory",
-  description: "Legacy static-cookie synchronizer using cookies.json; reprocessOnly rebuilds the saved order archive offline. This does not refresh browser login. For a signed-in shared Chrome session, use inventory/capture_from_chrome.mjs followed by inventory_import_snapshot. Legacy synchronization clears the MCP cache and returns inventory counts.",
+  description: "Legacy static-cookie synchronizer using cookies.json. reprocessOnly rebuilds the saved order archive offline. For a shared signed-in shop tab prefer inventory_refresh_from_chrome. Legacy synchronization clears the MCP cache and returns inventory counts.",
   inputSchema: { reprocessOnly: z.boolean().optional() },
 }, async ({ reprocessOnly } = {}) => {
   const py = process.env.PYTHON || "python";
@@ -1535,35 +1546,9 @@ server.registerTool("inventory_sync", {
   return text({ ok: p.status === 0, exitCode: p.status, uniqueKinds: vals.length, totalPcs, stdoutTail: tail, error: inv.__error || undefined });
 });
 
-server.registerTool("inventory_import_snapshot", {
-  title: "Validate or publish a complete browser-collected LCSC inventory snapshot",
-  description: "Pure local-data import; does not connect a browser or read cookies. Default mode=validate checks complete pagination, a stable first-page bookend and retention of prior active orders. Publish requires expectedInventorySha256 from validation and an explicit LCSC_INVENTORY path, stages all outputs, backs up existing files, and publishes inventory.json after its companions. Use inventory/capture_from_chrome.mjs on an explicitly shared signed-in shop tab to collect the input.",
-  inputSchema: {
-    snapshotPath: z.string().min(1),
-    mode: z.enum(["validate", "publish"]).optional(),
-    expectedInventorySha256: z.string().regex(/^(?:[a-f0-9]{64}|absent)$/).optional(),
-  },
-}, async ({ snapshotPath, mode = "validate", expectedInventorySha256 }) => {
-  if (mode === "publish" && (!process.env.LCSC_INVENTORY || INVENTORY_PATH === SAMPLE_INV_JSON)) {
-    return { ...text({ ok: false, error: { code: "PRIVATE_INVENTORY_PATH_REQUIRED",
-      message: "Set LCSC_INVENTORY to the intended private inventory file before publishing." } }), isError: true };
-  }
-  const args = [join(REPO_ROOT, "inventory", "import_snapshot.py"), "--snapshot", snapshotPath,
-    "--inventory", INVENTORY_PATH, "--mode", mode,
-    ...(expectedInventorySha256 ? ["--expected-sha256", expectedInventorySha256] : [])];
-  const result = spawnSync(process.env.PYTHON || "python", args, {
-    encoding: "utf-8", timeout: 30000, maxBuffer: 1024 * 1024, windowsHide: true,
-    env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
-  });
-  let report;
-  try { report = JSON.parse((result.stdout || "").trim()); }
-  catch {
-    report = { ok: false, error: { code: "IMPORT_PROCESS_FAILED",
-      message: "Local import did not return a completed result. Inspect the import lock and backups before retrying a publish." } };
-  }
-  if (result.status !== 0) report.ok = false;
-  if (report.ok && mode === "publish") _invCache = { mtime: 0, data: null };
-  return { ...text(report), ...(report.ok ? {} : { isError: true }) };
+registerInventoryRefresh(server, {
+  inventoryPath: INVENTORY_PATH, samplePath: SAMPLE_INV_JSON,
+  invalidate: () => { _invCache = { mtime: 0, data: null }; },
 });
 
 server.registerTool("pcb_setup_board", {
@@ -2033,29 +2018,56 @@ flowTool("pcb_flow_native_autoroute", "Autoroute using the EasyEDA Pro built-in 
   },
   (o) => flow.nativeAutoroute(o));
 
+server.registerTool("pcb_export_ibom", {
+  title: "Export lightweight offline 2D interactive BOM (HTML)",
+  description: "Generate a self-contained ~40-150 KB offline 2D Interactive HTML BOM directly from the active PCB (no Gerber export, avoids EasyEDA's 90+ MB native 3D/WASM HTML). Supports F/FB/B views (mirrored Back), search, DNP/TH badges, bidirectional highlight, and localStorage soldering progress.",
+  inputSchema: {
+    outDir: z.string().describe("Output directory where <prefix>_iBOM.html will be saved."),
+    prefix: z.string().optional().describe("Filename prefix (default 'PCB_Fab')."),
+    dnp: z.array(z.string().min(1)).optional().describe("Optional list of DNP component designators to badge in the BOM."),
+    includeTracks: z.boolean().optional().describe("Include copper tracks and vias preview (default true)."),
+    includeSilk: z.boolean().optional().describe("Include free silkscreen text overlay (default true)."),
+  },
+}, async ({ outDir, prefix = "PCB_Fab", dnp = [], includeTracks = true, includeSilk = true }) => {
+  try {
+    const res = await exportLiteIbom(cdpEval, { outDir, prefix, dnp, includeTracks, includeSilk });
+    return text(res);
+  } catch (e) {
+    return { ...text({ error: e?.message || String(e) }), isError: true };
+  }
+});
+
 server.registerTool("pcb_export_fab", {
-  title: "Export PCB fabrication files (Gerber ZIP, BOM, CPL, iBOM, optional STEP)",
-  description: "Export native PCB files and audit PCB/BOM/CPL/paste differences. Only explicit assembly options create a separate assembly-only ZIP. Review status and exceptions before production. Raw fabrication files are kept.",
+  title: "Export PCB fabrication files (Gerber ZIP, BOM, CPL, lite/native iBOM, optional STEP)",
+  description: "Export native PCB files for archive, external fabs, or stencil/assembly auditing. For direct JLCPCB ordering, prefer pcb_order_jlc (plus pcb_export_ibom for hand-soldering) without exporting Gerber. Uses lightweight ~40-150 KB 2D iBOM by default (ibom: 'lite' | 'native' | 'none'). Only explicit assembly options create a separate assembly-only ZIP.",
   inputSchema: {
     outDir: z.string().describe("Output directory path where exported manufacturing files will be saved."),
     prefix: z.string().optional().describe("Filename prefix (default 'PCB_Fab')."),
+    ibom: z.enum(["lite", "native", "none"]).optional().describe("Interactive BOM mode: 'lite' (default, fast offline 2D HTML <150 KB), 'native' (EasyEDA 90+ MB 3D/WASM HTML), or 'none'."),
+    includeGerber: z.boolean().optional().describe("Export Gerber ZIP (default true). Always exported when assembly is specified."),
     includeStep: z.boolean().optional().describe("Also export 3D STEP model (best-effort, default false)."),
     assembly: z.object({
       dnp: z.array(z.string().min(1)).describe("All unpopulated references. Must equal PCB minus BOM, use [] if none."),
       manual: z.array(z.string().min(1)).optional().describe("Hand-soldered parts in BOM. Exclude from paste and CPL only."),
     }).strict().optional(),
   },
-}, async ({ outDir, prefix = "PCB_Fab", includeStep = false, assembly }) => {
+}, async ({ outDir, prefix = "PCB_Fab", ibom = "lite", includeGerber = true, includeStep = false, assembly }) => {
   const initial = await fabSnapshot(cdpEval, Boolean(assembly));
   const sources = {};
   const slot = JSON.stringify("__easyedaFab_" + randomUUID());
   const safePrefix = String(prefix || "PCB_Fab").replace(/[^\w.-]+/g, "_");
-  const jobs = [
-    { kind: "gerber", filename: `${safePrefix}_Gerber.zip`, expr: `m.getGerberFile(${JSON.stringify(safePrefix + "_Gerber")})` },
+  const needGerber = Boolean(assembly) || includeGerber !== false;
+  const jobs = [];
+  if (needGerber) {
+    jobs.push({ kind: "gerber", filename: `${safePrefix}_Gerber.zip`, expr: `m.getGerberFile(${JSON.stringify(safePrefix + "_Gerber")})` });
+  }
+  jobs.push(
     { kind: "bom", filename: `${safePrefix}_BOM.csv`, expr: `m.getBomFile(${JSON.stringify(safePrefix + "_BOM")}, "csv")` },
     { kind: "cpl", filename: `${safePrefix}_CPL.csv`, expr: `m.getPickAndPlaceFile(${JSON.stringify(safePrefix + "_CPL")}, "csv", "mm")` },
-    { kind: "ibom", filename: `${safePrefix}_iBOM.html`, expr: `m.getInteractiveBomFile(${JSON.stringify(safePrefix + "_iBOM")})` },
-  ];
+  );
+  if (ibom === "native") {
+    jobs.push({ kind: "ibom", filename: `${safePrefix}_iBOM.html`, expr: `m.getInteractiveBomFile(${JSON.stringify(safePrefix + "_iBOM")})` });
+  }
   if (includeStep) {
     jobs.push({ kind: "step", filename: `${safePrefix}.step`, expr: `m.get3DFile(${JSON.stringify(safePrefix)}, "step")` });
   }
@@ -2143,13 +2155,25 @@ server.registerTool("pcb_export_fab", {
       errors.push({ kind: j.kind, error: e?.message || String(e) });
     }
   }
+  if (ibom === "lite") {
+    try {
+      const liteRes = await exportLiteIbom(cdpEval, { outDir, prefix: safePrefix, dnp: assembly?.dnp ?? [] });
+      written.push(liteRes.file);
+    } catch (e) {
+      errors.push({ kind: "ibom", mode: "lite", error: e?.message || String(e) });
+    }
+  }
   let audit;
-  try {
-    const after = await fabSnapshot(cdpEval, Boolean(assembly), initial.identity);
-    if (assembly && initial.fingerprint.sha256 !== after.fingerprint.sha256) throw new Error("PCB changed during export");
-    audit = await checkFab(sources, outDir, safePrefix, assembly);
-  } catch (e) {
-    audit = { status: "blocked", error: e.message };
+  if (!needGerber) {
+    audit = { status: "skipped", reason: "includeGerber=false" };
+  } else {
+    try {
+      const after = await fabSnapshot(cdpEval, Boolean(assembly), initial.identity);
+      if (assembly && initial.fingerprint.sha256 !== after.fingerprint.sha256) throw new Error("PCB changed during export");
+      audit = await checkFab(sources, outDir, safePrefix, assembly);
+    } catch (e) {
+      audit = { status: "blocked", error: e.message };
+    }
   }
   const failed = assembly && audit.status !== "derived";
   if (failed) errors.push({ kind: "assembly", error: audit.error });

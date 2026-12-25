@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectOrderPage, captureSnapshot, captureFromChrome, ORDER_ENDPOINT } from "../inventory/capture_from_chrome.mjs";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const origin = "https://member.szlcsc.com";
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -112,7 +114,7 @@ function fakeBridge(results) {
   writeFileSync(state, JSON.stringify({ tabs: [{ tab_id: 7, url: origin + "/orders" }],
     sendResults: results.map(value => ({ value })), log: [] }));
   writeFileSync(entry, "process.env.FAKE_STATE = " + JSON.stringify(state) + "; await import(" + JSON.stringify(fake) + ");");
-  return { entry, log: () => JSON.parse(readFileSync(state, "utf8")).log,
+  return { directory, entry, log: () => JSON.parse(readFileSync(state, "utf8")).log,
     cleanup: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
@@ -143,4 +145,61 @@ test("bridge capture failure cleans up and does not retry an expired page", asyn
     assert.equal(f.log().filter(e => e.name === "send_cdp" && e.args.method === "Runtime.evaluate").length, 2);
     assert.ok(f.log().some(e => e.name === "detach_tab"));
   } finally { f.cleanup(); }
+});
+
+test("MCP Chrome refresh preserves the local HTML address, verifies history and backs up before publishing", { timeout: 30000 }, async () => {
+  const part = order(5);
+  Object.assign(part.items[0], { productCode: "D123", productModel: "模拟 & 型号", breviaryImageUrl: "https://example.org/breviary/sample.jpg" });
+  const good = ok({ origin, requestedPage: 1, page: { currPage: 1, pageRow: 50, totalPage: 1, totalRow: 1 }, orders: [part] });
+  const f = fakeBridge([good, good, good, good, { ok: false, error: { code: "SESSION_EXPIRED" } }]);
+  const local = name => join(f.directory, name);
+  const inventory = local("inventory.json"), html = local("inventory.html");
+  writeFileSync(inventory, JSON.stringify({ D123: { lcsc: "D123", total_qty: 2, boxes: [] } }));
+  writeFileSync(local("orders_raw.json"), JSON.stringify([part]));
+  writeFileSync(html, "original page");
+  const originalNames = readdirSync(f.directory).sort();
+  const client = new Client({ name: "inventory-refresh-test", version: "1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL("../src/index.js", import.meta.url))],
+    env: { LCSC_INVENTORY: inventory, LCSC_SYNC_SCRIPT: local("must-not-run.py"),
+      EASYEDA_CHROME_TABS_MCP: f.entry, PYTHONDONTWRITEBYTECODE: "1" }, stderr: "pipe",
+  });
+  const call = async (name, args = {}) => {
+    const result = await client.callTool({ name, arguments: args });
+    return JSON.parse(result.content[0].text);
+  };
+  const refresh = args => call("inventory_refresh_from_chrome", { profileId: "p1", tabId: 7, ...args });
+  try {
+    await client.connect(transport);
+    const before = await call("inventory_status");
+    assert.equal(before.totalPcs, 2);
+    assert.equal(before.inventoryHtmlUri, pathToFileURL(html).href);
+    assert.equal((await call("inventory_check", { lcsc: "D123" })).owned_qty, 2);
+    assert.equal((await refresh({ mode: "publish", expectedInventorySha256: "0".repeat(64) })).error.code, "BASELINE_CHANGED");
+    assert.equal(f.log().length, 0);
+    const preview = await refresh({});
+    assert.equal(preview.mode, "validate");
+    assert.equal(preview.totalPcs, 5);
+    assert.equal(preview.currentInventorySha256, before.currentInventorySha256);
+    assert.deepEqual(readdirSync(f.directory).sort(), originalNames);
+    assert.equal(readFileSync(html, "utf8"), "original page");
+    assert.doesNotMatch(JSON.stringify(preview), /TEST-5|D123/);
+    const published = await refresh({ mode: "publish" });
+    assert.equal(published.ok, true);
+    assert.equal(published.inventoryHtmlUri, before.inventoryHtmlUri);
+    assert.equal(readFileSync(join(published.backupDir, "inventory.html"), "utf8"), "original page");
+    const page = readFileSync(html, "utf8");
+    for (const value of ["模拟 &amp; 型号", "TEST-5", "D123", "function flt()", "function srt(", "data-zoom="]) {
+      assert.ok(page.includes(value), value);
+    }
+    assert.equal((await call("inventory_check", { lcsc: "D123" })).owned_qty, 5);
+    assert.equal((await call("inventory_status")).currentInventorySha256, preview.candidateInventorySha256);
+    assert.equal((await refresh({ mode: "publish" })).error.code, "SESSION_EXPIRED");
+    assert.equal(readFileSync(html, "utf8"), page);
+    assert.equal(f.log().filter(e => e.name === "detach_tab").length, 3);
+    assert.deepEqual(readdirSync(f.directory).sort(), [...originalNames, "boxes.json", "inventory-backups", "inventory-refresh.json"].sort());
+  } finally {
+    await client.close();
+    f.cleanup();
+  }
 });
