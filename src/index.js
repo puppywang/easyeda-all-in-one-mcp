@@ -17,6 +17,7 @@ import { netClassColor, normalizeColor, setupNetClasses } from "./net-classes.mj
 import { classifyNoConnect } from "./nc-report.mjs";
 import { makeWireJobs } from "./wire-jobs.mjs";
 import { makeFlow } from "../pcb-flow/flow.mjs";
+import { FREE_TIER, chargeBlockMessage, crossesFreeLine, freeCheck, guardPaidProcess, raiseViaRules, viaMinimaMm } from "../pcb-flow/free-tier.mjs";
 import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
 import { makeSchematicUpdater } from "./schematic-update.mjs";
@@ -351,6 +352,8 @@ const server = new McpServer({ name: packageInfo.name, version: packageInfo.vers
 
 // Generic escape hatch: any of the ~700 eda.* methods.
 const edaCallArgLeaf = () => z.union([z.string(), z.number(), z.boolean(), z.null(), z.record(z.any())]);
+const paidProcessApproval = z.string().optional().describe("Only after the user explicitly accepted extra fab charges: quote their words. " +
+  `Needed to allow vias below ${FREE_TIER.limits.holeMm.min}/${FREE_TIER.limits.viaOuterMm.min} mm; never fill it in on your own judgement.`);
 const edaCallArg = z.union([
   z.string(),
   z.number(),
@@ -366,14 +369,20 @@ server.registerTool(
     description:
       "Invoke any EasyEDA Pro extension API method: window._EXTAPI_ROOT_[namespace][method](...args). " +
       "Covers all ~700 methods (sch_*, pcb_*, lib_*, dmt_*, sys_*). Use eda_list_api to discover. " +
-      "args must be a JSON array of the method's positional arguments.",
+      "args must be a JSON array of the method's positional arguments. " +
+      `DRC rule writes and vias that go below the no-surcharge via size (${FREE_TIER.limits.holeMm.min}/${FREE_TIER.limits.viaOuterMm.min} mm) are refused before dispatch without paidProcessApproval.`,
     inputSchema: {
       namespace: z.string().describe('e.g. "sch_PrimitiveComponent", "dmt_Project", "pcb_Net"'),
       method: z.string().describe('e.g. "getAll", "create", "getCurrentProjectInfo"'),
       args: z.array(edaCallArg).optional().describe("positional args array (default [])"),
+      paidProcessApproval,
     },
   },
-  async ({ namespace, method, args }) => text(await edaCall(namespace, method, args || []))
+  async ({ namespace, method, args, paidProcessApproval: approval }) => {
+    await guardPaidProcess({ namespace, method, args, approval,
+      readRules: async () => unwrap(await edaCall("pcb_Drc", "getCurrentRuleConfiguration")) });
+    return text(await edaCall(namespace, method, args || []));
+  }
 );
 
 // Discover the API surface.
@@ -1553,7 +1562,8 @@ registerInventoryRefresh(server, {
 
 server.registerTool("pcb_setup_board", {
   title: "Configure PCB layers, board outline, net classes, and differential pairs",
-  description: "Configure copper layer count (2, 4, 6...), draw/replace Board Outline (Layer 11) in mm (centered or bottom-left origin, optional corner radius), create/update DRC net classes and differential pairs, and save the active PCB.",
+  description: "Configure copper layer count (2, 4, 6...), draw/replace Board Outline (Layer 11) in mm (centered or bottom-left origin, optional corner radius), create/update DRC net classes and differential pairs, and save the active PCB. " +
+    "Set costTarget 'jlc_free' for a prototype unless the user accepts extra fab charges.",
   inputSchema: {
     widthMm: z.number().optional(),
     heightMm: z.number().optional(),
@@ -1573,9 +1583,25 @@ server.registerTool("pcb_setup_board", {
     rulePreset: z.string().optional().describe("Optional base DRC rule configuration name to clone (e.g. 'JLCPCB Capability(Multiple Layers Board)')."),
     ruleName: z.string().optional().describe("Custom DRC rule configuration name when updating DRC parameters (default 'Custom-MCP-DRC')."),
     diffPairLenToleranceMm: z.number().optional().describe("Update active DRC differential pair length tolerance max (mm), e.g. 60 for CAN-FD / USB-FS."),
+    costTarget: z.enum(["jlc_free"]).optional().describe("Design for JLCPCB free prototyping: refuse a size or layer count outside the free range, and raise the DRC via " +
+      `minimum / default to ${FREE_TIER.limits.holeMm.min}/${FREE_TIER.limits.viaOuterMm.min} mm (never loosens; existing smaller vias become DRC errors). Read back before saving.`),
+    paidProcessApproval,
     save: z.boolean().optional(),
   },
-}, async (cfg) => {
+}, async ({ paidProcessApproval: approval, ...cfg }) => {
+  const limits = FREE_TIER.limits;
+  if (cfg.costTarget) {
+    const over = [["widthMm", cfg.widthMm], ["heightMm", cfg.heightMm]].filter(([, v]) => v !== undefined && (v < limits.sideMm.min || v > limits.sideMm.max))
+      .map(([k, v]) => `${k} ${v} (free: ${limits.sideMm.min}-${limits.sideMm.max})`);
+    if (cfg.layers > limits.copperLayers.max) over.push(`layers ${cfg.layers} (free: up to ${limits.copperLayers.max})`);
+    if (over.length) throw new Error("Nothing changed: outside the JLCPCB free range: " + over.join(", ") + ". Ask the user before dropping costTarget.");
+  }
+  if (cfg.rulePreset && cfg.diffPairLenToleranceMm !== undefined && !cfg.costTarget && !approval?.trim()) {
+    // The preset replaces the whole rule set, including its via sizes.
+    const want = viaMinimaMm(await edaCall("pcb_Drc", "getRuleConfiguration", [cfg.rulePreset]).then(unwrap).catch(() => null));
+    const have = want && viaMinimaMm(unwrap(await edaCall("pcb_Drc", "getCurrentRuleConfiguration")));
+    if (crossesFreeLine(want, have)) throw new Error(chargeBlockMessage(want, have));
+  }
   if (cfg.netClasses) {
     if (new Set(cfg.netClasses.map(c => c.name)).size !== cfg.netClasses.length) throw new Error("Duplicate net class name");
     cfg.netClasses = cfg.netClasses.map(c => ({ ...c, nets: [...new Set(c.nets)], color: normalizeColor(c.color) }));
@@ -1703,6 +1729,20 @@ server.registerTool("pcb_setup_board", {
         out.savedRule = savedRule;
         out.currentRuleName = liveName;
         out.diffPairLenToleranceMm = liveTol;
+      }
+
+      if (cfg.costTarget) {
+        const hole = ${limits.holeMm.min}, outer = ${limits.viaOuterMm.min}, minima = ${viaMinimaMm};
+        const live = await r.pcb_Drc.getCurrentRuleConfiguration(), root = live?.config || live;
+        const before = minima(root), changed = (${raiseViaRules})(root, hole, outer);
+        if (changed) {
+          await r.pcb_Drc.overwriteCurrentRuleConfiguration(root);
+          if (cfg.ruleName) await r.pcb_Drc.saveRuleConfiguration(root, cfg.ruleName, true);
+        }
+        const after = minima(await r.pcb_Drc.getCurrentRuleConfiguration());
+        out.costTarget = { target: cfg.costTarget, viaRuleBeforeMm: before, viaRuleMm: after, changedValues: changed };
+        if (!after || after.holeMm < hole - 0.001 || after.outerMm < outer - 0.001)
+          throw new Error("The editor did not take the free via rule (reads back " + JSON.stringify(after) + "). PCB not saved.");
       }
 
       if (!verifyClasses) out.allNetClasses = await r.pcb_Drc.getAllNetClasses().catch(() => null);
@@ -1887,11 +1927,25 @@ flowTool("pcb_flow_drc_gate", "DRC gate (pass / fail)",
   "Returns pass, new [{category, count, baseline, examples}], known, fixed. rules (default true): saves the editor's " +
   "DRC rule configuration to work/drc_rules.json and checks it against the fab parameters (free-router fab check): " +
   "rules.limits are the widths / gaps routing must keep (the stricter of fab and editor), rules.looser / warning list " +
-  "editor rules looser than what the fab can make. free-router rules gen --work picks up drc_rules.json.",
+  "editor rules looser than what the fab can make. free-router rules gen --work picks up drc_rules.json. " +
+  "These limits are what the fab CAN make, not what is free: rules.freeLine is the via size without a surcharge, and freeTier " +
+  "is the pcb_free_check result (cost never changes pass). Do not loosen rules towards the fab limit without asking the user.",
   { workDir, baseline: z.enum(["compare", "save", "none"]).optional(),
     rebuild: z.boolean().optional().describe("rebuild all pours first (default true)"),
     rules: z.boolean().optional().describe("save and check the editor's DRC rules (default true)") },
   ({ workDir, baseline, rebuild, rules }) => flow.drcGate(workDir, { baseline, rebuild, rules }));
+
+server.registerTool("pcb_free_check", {
+  title: "Will this board cost extra? (JLCPCB free prototyping)",
+  description: "Read-only check of the active PCB against the JLCPCB free-prototype range: board size, layers, via and pad holes, via rule. " +
+    "verdict: over_free_limits | may_charge | unknown | no_charge_found, with the offending sizes and counts, how well each limit is " +
+    "documented, and confirmOnOrderPage (what the board file cannot show: coupon, thickness, colour, finish, options). " +
+    "Uploads nothing and reads no price. Run it before routing and again before pcb_order_jlc.",
+  inputSchema: {},
+}, async () => {
+  const result = await freeCheck((src) => cdpEval(src, "pcb"));
+  return { ...text(result), ...(result.error ? { isError: true } : {}) };
+});
 
 flowTool("pcb_flow_metrics", "Routing metrics", "Track segments, length per layer (mm), width histogram, vias per net.",
   {}, () => flow.metrics());
@@ -2182,11 +2236,12 @@ server.registerTool("pcb_export_fab", {
 
 server.registerTool("pcb_order_jlc", {
   title: "Generate one-click JLCPCB / LCSC order transfer links (free PCB / SMT / BOM)",
-  description: "Generate direct EasyEDA Pro -> JLCPCB PCB order URL (supports monthly JLCPCB free PCB prototyping coupons), JLCPCB SMT BOM URL, and LCSC component BOM URL via pcb_ManufactureData. Optionally trigger EasyEDA Pro's native placePcbOrder() checkout dialog.",
+  description: "Generate direct EasyEDA Pro -> JLCPCB PCB order URL (supports monthly JLCPCB free PCB prototyping coupons), JLCPCB SMT BOM URL, and LCSC component BOM URL via pcb_ManufactureData. freeCheck (see pcb_free_check) comes first in the result: show the user its charged, unknown and unconfirmed items together with the links. Optionally trigger EasyEDA Pro's native placePcbOrder() checkout dialog.",
   inputSchema: {
     openPcbOrder: z.boolean().optional().describe("Also open JLCPCB PCB order page in EasyEDA Pro via placePcbOrder() (default false)."),
   },
 }, async ({ openPcbOrder = false } = {}) => {
+  const freeTier = await freeCheck((s) => cdpEval(s, "pcb"));
   const src = `async () => {
     const m = window._EXTAPI_ROOT_?.pcb_ManufactureData;
     if (!m) return { __error: "pcb_ManufactureData unavailable" };
@@ -2215,7 +2270,7 @@ server.registerTool("pcb_order_jlc", {
   }`;
   const res = unwrap(await cdpEval(src, "pcb"));
   if (res?.__error || res?.error) return text({ error: res.__error || res.error });
-  return text(res);
+  return text({ freeCheck: freeTier, ...res });
 });
 
 const transport = new StdioServerTransport();

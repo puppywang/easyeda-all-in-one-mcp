@@ -1,0 +1,21 @@
+{
+  "id": "jlc-free-prototype",
+  "checkedOn": "2026-12-26",
+  "recheckAfterDays": 90,
+  "sources": {
+    "guide": "https://www.jlc.com/portal/server_guide_65083.html",
+    "process": "https://www.jlc.com/portal/vtechnology.html"
+  },
+  "limits": {
+    "sideMm": { "min": 10, "max": 100, "evidence": "official free-prototype guide" },
+    "copperLayers": { "min": 1, "max": 6, "evidence": "official free-prototype guide" },
+    "holeMm": {
+      "min": 0.3,
+      "evidence": "conservative line, not in the official guide: 0.30 mm holes were quoted without a surcharge and 0.15 mm holes with one on real 4-layer orders (2026-12); the process table calls 0.15 mm unconventional and expensive. Between 0.15 and 0.30 mm the exact threshold is unverified"
+    },
+    "viaOuterMm": {
+      "min": 0.5,
+      "evidence": "the 0.30/0.50 mm via is the only size confirmed without a surcharge (real 4-layer order, 2026-12); smaller rings are unverified"
+    }
+  }
+}

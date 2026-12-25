@@ -25,6 +25,7 @@ import { ROUTING_CLEAR_PRELUDE } from "./routing-clear.mjs";
 import { inspectRouteEvidence, parseRouterClearanceLog, ROUTE_IMPORT_PROOF_PRELUDE } from "./route-evidence.mjs";
 import { saveRouteJob, loadRouteJob } from "./route-job.mjs";
 import { captureRouteValidation, inspectRouteValidation } from "./route-validation.mjs";
+import { FREE_FIRST, FREE_TIER, freeCheck } from "./free-tier.mjs";
 import { createStitchFlow, STITCH_PRELUDE } from "./stitch-flow.mjs";
 import { createSchematicSnapshotReader } from "./schematic-snapshot.mjs";
 
@@ -395,6 +396,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         ...(router.jar ? { localJar: { path: router.jar, java: router.path } } : {}),
         ...(runs.length > 1 ? { bestSeed: best.seed, runs: runs.map(runSummary) } : {}),
         ...(router.downloaded ? { installed: router.path } : {}) };
+      if (best.incomplete > 0) res.freeFirst = FREE_FIRST;
       if (warn.length) res.warnings = warn;
       if (created) res.floorplanCreated = created;
       if (before.backup) res.backup = before.backup;
@@ -641,6 +643,8 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
           const layers = v.result.layers || 4;
           const chk = JSON.parse(freeRouter(["fab", "check", "--editor-rules", rfile, "--layers", String(layers), "--json"], 60));
           out.rules = { file: rfile, ruleSet: v.result.name || "(current)", layers, limits: chk.effective,
+            freeLine: { viaHoleMm: FREE_TIER.limits.holeMm.min, viaOuterMm: FREE_TIER.limits.viaOuterMm.min,
+              note: "limits are what the fab can make; vias below freeLine may cost extra, so ask the user before loosening" },
             looser: chk.check.filter((r) => r.verdict === "looser"),
             stricter: chk.check.filter((r) => r.verdict === "stricter").map((r) => `${r.label} ${r.editor} ${r.unit} (fab ${r.fab})`) };
           if (out.rules.looser.length) out.warning = "the editor DRC is looser than the fab on: " +
@@ -649,6 +653,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
           out.rules = { error: e.message };
         }
       }
+      out.freeTier = await freeCheck(evalFn); // cost is reported next to the gate, it never changes pass
       return out;
     },
 
