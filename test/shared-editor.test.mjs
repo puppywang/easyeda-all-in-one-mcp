@@ -101,6 +101,24 @@ test("failure to acknowledge focus disable still detaches and reports the cleanu
   } finally { await ed.close(); t.cleanup(); }
 });
 
+test("a busy debugger reports ownership without dispatching a command", async () => {
+  const t = setup([], { attachError: "Tab is in use by another debugger session" });
+  const ed = sharedEditor(t.entry);
+  try {
+    await assert.rejects(ed.send("Runtime.evaluate", {}), error =>
+      error.notDispatched && /EDITOR_BUSY.*Tab is in use by another debugger session.*detach_tab/.test(error.message));
+    assert.equal(t.count("send_cdp"), 0);
+  } finally { await ed.close(); t.cleanup(); }
+});
+
+test("short read budgets use the bridge timeout without increasing the shared ceiling", async () => {
+  await withEditor(["ok", "ok"], {}, async (ed, t) => {
+    await ed.send("Runtime.evaluate", {}, 12000);
+    await ed.send("Runtime.evaluate", {}, 120000);
+    assert.deepEqual(t.log().filter(e => e.args.method === "Runtime.evaluate").map(e => e.args.timeout_ms), [12000, 55000]);
+  });
+});
+
 test("a lapsed lease (idle_timeout) is re-attached and the command sent once more", async () => {
   await withEditor(["err:Debugger session detached: idle_timeout", "ok"], {}, async (ed, t) => {
     assert.deepEqual(await ed.send("Runtime.evaluate", {}), { result: { value: "Runtime.evaluate" } });

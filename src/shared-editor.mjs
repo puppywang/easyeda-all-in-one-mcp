@@ -72,7 +72,15 @@ export function sharedEditor(entry, { now = Date.now } = {}) {
     }
     const rawTtl = Number(process.env.EASYEDA_ATTACH_TTL || 600);
     const ttl_seconds = Math.min(1800, Math.max(30, Number.isFinite(rawTtl) ? Math.round(rawTtl) : 600));
-    session = (await call("attach_tab", { ...matches[0], ttl_seconds })).session_id;
+    try {
+      session = (await call("attach_tab", { ...matches[0], ttl_seconds })).session_id;
+    } catch (error) {
+      if (/in use by another debugger session/i.test(error.message)) {
+        throw new Error("[EDITOR_BUSY] " + error.message +
+          ". Release the debugger in the owning client (e.g. Chrome Tabs detach_tab), keep the EDA tab shared and retry.");
+      }
+      throw error;
+    }
     ttlMs = ttl_seconds * 1000;
     // EDA's async callbacks can be severely throttled while document.hidden is true.
     // The target-local emulation keeps callbacks active without Page.bringToFront.
@@ -99,17 +107,19 @@ export function sharedEditor(entry, { now = Date.now } = {}) {
   }
 
   return {
-    async send(method, params) {
+    async send(method, params, timeoutMs = 55000) {
       for (let attempt = 0; ; attempt++) {
-        await ensureSession();
+        try { await ensureSession(); }
+        catch (error) { error.notDispatched = true; throw error; }
         const id = session;
         lastUse = now();
         try {
-          return await call("send_cdp", { session_id: id, method, params, timeout_ms: 55000 });
+          return await call("send_cdp", { session_id: id, method, params, timeout_ms: Math.min(timeoutMs, 55000) });
         } catch (error) {
           const message = String(error?.message || error);
           if (/detach|disconnect|unknown session|expired|timed out|timeout/i.test(message) && session === id) await close();
           if (attempt === 0 && NOT_SENT.test(message)) continue;
+          if (NOT_SENT.test(message)) error.notDispatched = true;
           throw error;
         }
       }

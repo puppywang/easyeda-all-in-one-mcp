@@ -23,12 +23,22 @@ const backgroundHint = (s) => (s && s.visibility === "hidden"
 // evalFn(src): evaluates the source of an async function in the editor page and returns its value.
 export function makePageJobs(evalFn) {
   // callSrc: source of an async function (r, job) => value; r is window._EXTAPI_ROOT_, job holds operation flags. Returns { joined }.
-  async function startPageJob(key, callSrc, { wireDigest = null } = {}) {
-    return unwrap(await evalFn(`async () => {
+  async function startPageJob(key, callSrc, { wireDigest = null, projectDigest = null } = {}) {
+    const result = await evalFn(`async () => {
       const r = window._EXTAPI_ROOT_;
       if (!r) return { __error: "no _EXTAPI_ROOT_ (open an EasyEDA editor doc)" };
       const jobs = (window.__mcpJobs ||= {});
       let job = jobs[${JSON.stringify(key)}];
+      const projectDigest = ${JSON.stringify(projectDigest)};
+      if (projectDigest) {
+        if (job && job.projectDigest !== projectDigest) return { __error: "Project name already used with different parameters" };
+        // A create must never be restarted, even after it completed or the open failed.
+        if (job) return { __ok: true, result: { joined: true } };
+        if (typeof r.dmt_Project?.createProject !== "function" || typeof r.dmt_Project?.openProject !== "function")
+          return { __error: "[EDITOR_UNAVAILABLE] Project APIs are unavailable. No project was created." };
+        if (Object.values(jobs).some(j => j.projectDigest && j.state === "pending"))
+          return { __error: "Another project creation is still running in this tab" };
+      }
       const wireDigest = ${JSON.stringify(wireDigest)};
       if (wireDigest) {
         if (job && job.wireDigest !== wireDigest) return { __error: "Wire batch rejected: batchId already used for other items" };
@@ -39,7 +49,7 @@ export function makePageJobs(evalFn) {
       }
       const joined = !!job && job.state === "pending" && (${JSON.stringify(key.startsWith("import:"))} || Date.now() - job.t0 < ${JOB_STALE_MS});
       if (!joined) {
-        job = jobs[${JSON.stringify(key)}] = { state: "pending", t0: Date.now(), flags: {}, wireDigest };
+        job = jobs[${JSON.stringify(key)}] = { state: "pending", t0: Date.now(), flags: {}, wireDigest, projectDigest };
         const fn = (${callSrc});
         Promise.resolve().then(() => fn(r, job)).then((v) => {
           try { job.value = v === undefined ? null : JSON.parse(JSON.stringify(v)); } catch { job.value = String(v); }
@@ -50,14 +60,16 @@ export function makePageJobs(evalFn) {
         });
       }
       return { __ok: true, result: { joined } };
-    }`));
+    }`);
+    if (result?.__error) throw Object.assign(new Error(result.__error), { notDispatched: true });
+    return unwrap(result);
   }
 
   // Poll a page job until until(res) holds (default: no longer pending) or timeoutMs passes. stepSrc, the source of a
   // function (r, job), runs on every poll before the state is read (e.g. to click a confirmation modal; it may set
   // job.flags.*). A poll that times out because the page is busy counts as "still pending". Returns
   // { state: pending|done|error|missing, value, error, flags, seconds, visibility, timedOut }.
-  async function pollPageJob(key, { timeoutMs, intervalMs = 400, stepSrc, until = (s) => s.state !== "pending" }) {
+  async function pollPageJob(key, { timeoutMs, intervalMs = 400, stepSrc, projectDigest, until = (s) => s.state !== "pending" }) {
     const deadline = Date.now() + timeoutMs;
     let last = { state: "pending" };
     for (;;) {
@@ -65,6 +77,8 @@ export function makePageJobs(evalFn) {
         last = unwrap(await evalFn(`async () => {
           const r = window._EXTAPI_ROOT_;
           const job = (window.__mcpJobs || {})[${JSON.stringify(key)}];
+          ${projectDigest ? `if (job && job.projectDigest !== ${JSON.stringify(projectDigest)})
+            return { __error: "Project creation job changed after reconnect" };` : ""}
           ${stepSrc ? `try { await (${stepSrc})(r, job); } catch (e) { return { __error: e.message || String(e) }; }` : ""}
           const visibility = document.visibilityState;
           if (!job) return { __ok: true, result: { state: "missing", visibility } };
@@ -75,9 +89,10 @@ export function makePageJobs(evalFn) {
       } catch (e) {
         if (!isEvalTimeout(e)) throw e; // the page is busy: keep waiting until the deadline
         last = { ...last, pollError: String(e.message || e) };
+        if (projectDigest) return { ...last, timedOut: true };
       }
       if (Date.now() >= deadline) return { ...last, timedOut: true };
-      await sleep(intervalMs);
+      await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
     }
   }
 

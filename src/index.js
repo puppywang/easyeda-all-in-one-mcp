@@ -20,6 +20,7 @@ import { makeFlow } from "../pcb-flow/flow.mjs";
 import { FREE_TIER, chargeBlockMessage, crossesFreeLine, freeCheck, guardPaidProcess, raiseViaRules, viaMinimaMm } from "../pcb-flow/free-tier.mjs";
 import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
+import { makeProjectJobs } from "./project-jobs.mjs";
 import { makeSchematicUpdater } from "./schematic-update.mjs";
 import { placeSchematicComponent } from "./schematic-place.mjs";
 import { registerInventoryRefresh } from "../inventory/tools.mjs";
@@ -176,7 +177,7 @@ async function getConn() {
 }
 
 function send(state, method, params, timeoutMs = 120000) {
-  if (sharedTab && state === sharedTab) return sharedTab.send(method, params);
+  if (sharedTab && state === sharedTab) return sharedTab.send(method, params, timeoutMs);
   const id = state.nextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -198,17 +199,19 @@ function send(state, method, params, timeoutMs = 120000) {
 
 // Evaluate an async-function source string in the page; returns its (returnByValue) result.
 // docKind recovery is allowed only for an explicit pre-dispatch failure. An exception can follow a partial write.
-async function cdpEval(asyncFnSrc, docKind) {
+async function cdpEval(asyncFnSrc, docKind, timeoutMs) {
   const expression = `(${asyncFnSrc})()`;
   let activeConnection;
   const doEval = async () => {
-    const c = activeConnection = await getConn();
+    try { activeConnection = await getConn(); }
+    catch (error) { error.notDispatched = true; throw error; }
+    const c = activeConnection;
     const r = await send(c, "Runtime.evaluate", {
       expression,
       awaitPromise: true,
       returnByValue: true,
       userGesture: true,
-    });
+    }, timeoutMs);
     if (r.exceptionDetails) {
       const d = r.exceptionDetails;
       throw new Error(`Page exception: ${d.exception?.description || d.text || JSON.stringify(d)}`);
@@ -246,9 +249,9 @@ async function edaCallRaw(namespace, method, args = []) {
 // PCB), so a following sch_/pcb_ op can target a stale doc. Recovery uses only an explicitly remembered
 // or unambiguous document, and retries only errors marked before the requested operation was dispatched.
 let lastSchPage = null, lastPcb = null;
-async function resolveProjectDocs() {
-  const info = await edaCallRaw("dmt_Project", "getCurrentProjectInfo");
-  const proj = info && info.__ok ? info.result : info;
+const projects = makeProjectJobs((src, timeoutMs) => cdpEval(src, undefined, timeoutMs));
+async function resolveProjectDocs(timeoutMs) {
+  const proj = await projects.info({ timeoutMs });
   const pcbs = [], schPages = [];
   try {
     for (const it of (proj && proj.data) || []) {
@@ -259,7 +262,11 @@ async function resolveProjectDocs() {
   return { pcbs, schPages };
 }
 async function rememberOpenedDoc(uuid) {
-  try { const { pcbs } = await resolveProjectDocs(); if (pcbs.includes(uuid)) lastPcb = uuid; else lastSchPage = uuid; } catch {}
+  try {
+    const { pcbs, schPages } = await resolveProjectDocs(5000);
+    if (pcbs.includes(uuid)) lastPcb = uuid;
+    else if (schPages.includes(uuid)) lastSchPage = uuid;
+  } catch {} // Best-effort hint only. The document is already open.
 }
 async function reopenForKind(kind) {
   let target = kind === "pcb" ? lastPcb : lastSchPage;
@@ -408,25 +415,20 @@ server.registerTool(
 );
 
 // Project
-server.registerTool("project_info", { title: "Current project info", description: "dmt_Project.getCurrentProjectInfo()", inputSchema: {} },
-  async () => text(unwrap(await edaCall("dmt_Project", "getCurrentProjectInfo"))));
+server.registerTool("project_info", { title: "Current project info",
+  description: "Read the current project after its tree is ready. Returns null if no project is loaded. Optional projectUuid verifies the active project without switching.",
+  inputSchema: {
+    projectUuid: z.string().min(1).optional(),
+    timeoutMs: z.number().int().min(1).max(50000).optional().describe("Project readiness and read timeout (default 30000 ms)"),
+  } }, async args => text(await projects.info(args)));
 
 server.registerTool(
   "project_create",
-  { title: "Create + open project", description: "Create a new project and open it. Returns new projectUuid + current project info.",
-    inputSchema: { friendlyName: z.string(), name: z.string().describe("a-zA-Z0-9- only"), description: z.string().optional() } },
-  async ({ friendlyName, name, description }) => {
-    const src = `async () => {
-      const r = window._EXTAPI_ROOT_;
-      try {
-        const uuid = await r.dmt_Project.createProject(${JSON.stringify(friendlyName)}, ${JSON.stringify(name)}, undefined, undefined, ${JSON.stringify(description || "")});
-        if (uuid) { await r.dmt_Project.openProject(uuid); await new Promise(z=>setTimeout(z,800)); }
-        const info = await r.dmt_Project.getCurrentProjectInfo();
-        return { __ok: true, result: { projectUuid: uuid, current: info } };
-      } catch(e){ return { __error: e.name+": "+e.message }; }
-    }`;
-    return text(unwrap(await cdpEval(src)));
-  }
+  { title: "Create + open project",
+    description: "Create and open once per name. Returns projectUuid + verified current project. On timeout keep the same server and repeat the same name, friendlyName and description to check the job. After a restart and page reload check recent projects first.",
+    inputSchema: { friendlyName: z.string(), name: z.string().min(1).describe("a-zA-Z0-9- only"), description: z.string().optional(),
+      timeoutMs: z.number().int().min(1).max(50000).optional().describe("Wait budget for creation and readback (default 45000 ms)") } },
+  async args => text(await projects.create(args))
 );
 
 server.registerTool("open_document", { title: "Open a document (schematic page / PCB)",

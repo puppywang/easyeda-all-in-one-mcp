@@ -25,7 +25,8 @@ function editor() {
     sch_PrimitiveWire: { getAll: async () => [], create: async () => ({}) },
   };
   const window = { _EXTAPI_ROOT_: r };
-  const context = { window, document: { visibilityState: "visible" }, crypto: globalThis.crypto, TextEncoder, btoa };
+  const context = { window, document: { visibilityState: "visible" }, crypto: globalThis.crypto, TextEncoder, btoa,
+    setTimeout, clearTimeout };
   const evaluate = async src => JSON.parse(JSON.stringify(await runInNewContext("(" + src + ")()", context)));
   return { r, window, context, evaluate };
 }
@@ -68,6 +69,36 @@ async function withClient(fn) {
     await new Promise(resolve => http.close(resolve));
   }
 }
+
+test("stdio project tools wait, resume, reject an identity change and resolve the PCB from the same project", () =>
+  withClient(async ({ r, call, client }) => {
+    const { tools } = await client.listTools();
+    for (const name of ["project_info", "project_create"]) {
+      assert.equal(tools.find(t => t.name === name).inputSchema.properties.timeoutMs.maximum, 50000);
+    }
+    const project = { uuid: "p", data: [{ pcb: { uuid: "b" } }] };
+    let writes = 0, release, current;
+    r.dmt_Project = {
+      createProject: async () => { writes++; return "p"; },
+      openProject: () => new Promise(resolve => { release = () => { current = project; resolve(true); }; }),
+      getReadyState: async () => current ? "ready" : "notLoaded",
+      waitForReady: async uuid => !uuid || uuid === current?.uuid,
+      getCurrentProjectInfo: async () => current,
+    };
+    assert.equal(await call("project_info", {}), null);
+    const args = { name: "demo", friendlyName: "Fixture" };
+    assert.match(await call("project_create", { ...args, timeoutMs: 25 }, true), /PROJECT_PENDING.*projectUuid=p/);
+    release();
+    assert.deepEqual(await call("project_create", args), { projectUuid: "p", current: project });
+    assert.deepEqual(await call("project_info", { projectUuid: "p" }), project);
+    r.dmt_EditorControl = { openDocument: async id => id + "@p" };
+    r.dmt_SelectControl.getCurrentDocumentInfo = async () => pcb;
+    r.pcb_PrimitivePad = { getAll: async () => [{ net: "GND" }] };
+    assert.equal((await call("pcb_net_summary", {})).pcbUuid, "b");
+    current = { uuid: "other" };
+    assert.match(await call("project_create", args, true), /Created projectUuid=p.*PROJECT_NOT_READY/);
+    assert.equal(writes, 1);
+  }));
 
 test("wire batch stays queryable across a timeout, refuses concurrent writes and never replays", () => withClient(async ({ r, window, call }) => {
   let resolveWire, writes = 0, flags = 0;

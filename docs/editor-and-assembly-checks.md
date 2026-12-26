@@ -2,6 +2,23 @@
 
 适用于本仓库源码启动的 MCP。在已有进程中更新源码后，重新连接并确认工具列表里有 `sch_wire_batch_status` 和 `pcb_export_ibom`，且 `pcb_export_fab` 有 `assembly` / `ibom` / `includeGerber` 参数。丝印规划和导出核对使用 Python 3.10 以上版本的标准库，解释器由 `PYTHON` 指定，默认用 `python`。
 
+## 工程创建与连接超时
+
+先调用 `project_info {}`。当前没有加载工程时返回 `null`。如需核对指定工程，传入 `projectUuid`。这个参数只校验当前工程，不会打开或切换工程。默认等待 30 秒。支持就绪接口的编辑器会先检查[工程加载状态](https://prodocs.lceda.cn/cn/api/reference/pro-api.edmt_projectreadystate.html)，再[等待工程树构建完成](https://prodocs.lceda.cn/cn/api/reference/pro-api.dmt_project.waitforready.html)。
+
+`project_create` 默认等待 45 秒。成功时仍返回 `{ projectUuid, current }`，其中 `current.uuid` 必须与新工程的 UUID 相同。这两个工具均接受可选的 `timeoutMs`，整数范围 1–50000 毫秒。该参数控制等待预算，连接和调试器清理也会耗时。
+
+| 收到的结果 | 建议操作 |
+|---|---|
+| `EDITOR_BUSY` | 在占用方释放调试器。若是 Chrome Tabs，调用其 `detach_tab`，保留共享标签页。 |
+| `EDITOR_TIMEOUT` | 浏览器调试指令未及时返回。先核实共享页面和连接，保留错误原文。 |
+| `PROJECT_TIMEOUT`、`PROJECT_NOT_READY` | 查看报错中的阶段。已有 UUID 时用 `project_info` 核对，检查页面是否仍在加载。 |
+| `PROJECT_PENDING` | 用原来的 `name`、`friendlyName`、`description` 查询同一任务，可调整等待时间。 |
+| `PROJECT_UNKNOWN`、`PROJECT_FAILED` | 先查最近工程和报错中的 UUID。工程可能已创建，打开或查询仍可能失败。 |
+| `PROJECT_CONFLICT`、`PROJECT_MISMATCH` | 分别检查创建参数或当前工程，停止后续写入。 |
+
+同一服务进程按工程名记住已经发出的请求，编辑器页面也保留创建任务。同名同参数的重试会继续查询原任务或按 UUID 回读。若只丢失页面任务且服务仍运行，结果不明确时会停止。**服务重启且页面重载后，两份记录都可能丢失。** 此时先检查最近工程，避免重复创建。终止一个 MCP 请求不会取消已发到页面的任务。
+
 ## 批量接线超时后查进度
 
 在目标原理图页调用 `sch_wire_batch`。以下坐标仅用于示例。
