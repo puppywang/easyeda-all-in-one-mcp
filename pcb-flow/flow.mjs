@@ -26,6 +26,7 @@ import { inspectRouteEvidence, parseRouterClearanceLog, ROUTE_IMPORT_PROOF_PRELU
 import { saveRouteJob, loadRouteJob } from "./route-job.mjs";
 import { captureRouteValidation, inspectRouteValidation } from "./route-validation.mjs";
 import { FREE_FIRST, FREE_TIER, freeCheck } from "./free-tier.mjs";
+import { layerCoverage } from "../src/layer-rules.mjs";
 import { createStitchFlow, STITCH_PRELUDE } from "./stitch-flow.mjs";
 import { createSchematicSnapshotReader } from "./schematic-snapshot.mjs";
 
@@ -647,6 +648,12 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
               note: "limits are what the fab can make; vias below freeLine may cost extra, so ask the user before loosening" },
             looser: chk.check.filter((r) => r.verdict === "looser"),
             stricter: chk.check.filter((r) => r.verdict === "stricter").map((r) => `${r.label} ${r.editor} ${r.unit} (fab ${r.fab})`) };
+          const coverage = layerCoverage(v.result.config?.config ?? v.result.config, v.result.layers);
+          if (coverage) {
+            out.rules.layerCoverage = coverage;
+            if (!coverage.innerTrack || !coverage.innerSpacing)
+              out.rules.layerNote = "Missing factory 0.5 oz inner routing tables. Check custom rules or preview pcb_setup_board with previewLayerRules.";
+          }
           if (out.rules.looser.length) out.warning = "the editor DRC is looser than the fab on: " +
             out.rules.looser.map((r) => `${r.label} ${r.editor} < ${r.fab} ${r.unit}`).join(", ");
         } catch (e) {

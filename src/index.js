@@ -21,6 +21,7 @@ import { FREE_TIER, chargeBlockMessage, crossesFreeLine, freeCheck, guardPaidPro
 import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
 import { makeProjectJobs } from "./project-jobs.mjs";
+import { MULTI_PRESET, layerCoverage, layerRules, verifyLayerRules } from "./layer-rules.mjs";
 import { makeSchematicUpdater } from "./schematic-update.mjs";
 import { placeSchematicComponent } from "./schematic-place.mjs";
 import { registerInventoryRefresh } from "../inventory/tools.mjs";
@@ -1565,13 +1566,14 @@ registerInventoryRefresh(server, {
 server.registerTool("pcb_setup_board", {
   title: "Configure PCB layers, board outline, net classes, and differential pairs",
   description: "Configure copper layer count (2, 4, 6...), draw/replace Board Outline (Layer 11) in mm (centered or bottom-left origin, optional corner radius), create/update DRC net classes and differential pairs, and save the active PCB. " +
+    "On 4+ layers, layers or costTarget also merges multilayer routing limits into recognized factory rules. Preview first with previewLayerRules. " +
     "Set costTarget 'jlc_free' for a prototype unless the user accepts extra fab charges.",
   inputSchema: {
     widthMm: z.number().optional(),
     heightMm: z.number().optional(),
     cornerRadiusMm: z.number().optional(),
     origin: z.enum(["center", "bottom_left"]).optional(),
-    layers: z.number().int().optional(),
+    layers: z.number().int().min(1).optional(),
     netClasses: z.array(z.object({
       name: z.string().min(1),
       nets: z.array(z.string().min(1)),
@@ -1582,7 +1584,8 @@ server.registerTool("pcb_setup_board", {
       pos: z.string(),
       neg: z.string(),
     })).optional(),
-    rulePreset: z.string().optional().describe("Optional base DRC rule configuration name to clone (e.g. 'JLCPCB Capability(Multiple Layers Board)')."),
+    rulePreset: z.string().optional().describe("On 4+ layers, 'JLCPCB Capability(Multiple Layers Board)' opts custom rules into the conservative routing merge. Other presets are cloned only with diffPairLenToleranceMm."),
+    previewLayerRules: z.boolean().optional().describe("Read-only preview of layer rules for the requested or current layer count. Does not change or save the PCB."),
     ruleName: z.string().optional().describe("Custom DRC rule configuration name when updating DRC parameters (default 'Custom-MCP-DRC')."),
     diffPairLenToleranceMm: z.number().optional().describe("Update active DRC differential pair length tolerance max (mm), e.g. 60 for CAN-FD / USB-FS."),
     costTarget: z.enum(["jlc_free"]).optional().describe("Design for JLCPCB free prototyping: refuse a size or layer count outside the free range, and raise the DRC via " +
@@ -1598,7 +1601,8 @@ server.registerTool("pcb_setup_board", {
     if (cfg.layers > limits.copperLayers.max) over.push(`layers ${cfg.layers} (free: up to ${limits.copperLayers.max})`);
     if (over.length) throw new Error("Nothing changed: outside the JLCPCB free range: " + over.join(", ") + ". Ask the user before dropping costTarget.");
   }
-  if (cfg.rulePreset && cfg.diffPairLenToleranceMm !== undefined && !cfg.costTarget && !approval?.trim()) {
+  if (cfg.rulePreset && cfg.rulePreset !== MULTI_PRESET && !cfg.previewLayerRules &&
+      cfg.diffPairLenToleranceMm !== undefined && !cfg.costTarget && !approval?.trim()) {
     // The preset replaces the whole rule set, including its via sizes.
     const want = viaMinimaMm(await edaCall("pcb_Drc", "getRuleConfiguration", [cfg.rulePreset]).then(unwrap).catch(() => null));
     const have = want && viaMinimaMm(unwrap(await edaCall("pcb_Drc", "getCurrentRuleConfiguration")));
@@ -1615,19 +1619,67 @@ server.registerTool("pcb_setup_board", {
     const out = {};
     try {
       let verifyClasses;
-      const target = cfg.netClasses?.length ? await r.dmt_SelectControl.getCurrentDocumentInfo() : null;
+      const multi = ${JSON.stringify(MULTI_PRESET)};
+      const target = { ...await r.dmt_SelectControl.getCurrentDocumentInfo() };
       const guard = async () => {
         const current = await r.dmt_SelectControl.getCurrentDocumentInfo();
         if (!target?.uuid || !target.parentProjectUuid || target.documentType !== 3 || current?.documentType !== 3 ||
             current.uuid !== target.uuid || current.parentProjectUuid !== target.parentProjectUuid)
-          throw new Error("Active PCB changed during net class setup");
+          throw new Error("Active PCB changed during board setup");
       };
-      if (cfg.netClasses?.length) await guard();
-      if (cfg.layers !== undefined) {
-        const okLayers = await r.pcb_Layer.setTheNumberOfCopperLayers(cfg.layers);
-        out.setCopperLayersOk = okLayers;
+      const currentLayers = await r.pcb_Layer.getTheNumberOfCopperLayers();
+      const layers = cfg.layers ?? currentLayers;
+      if (!Number.isInteger(layers) || layers < 1 || (layers > 1 && layers % 2)) throw new Error("Invalid copper layer count");
+      if (cfg.costTarget && layers > ${limits.copperLayers.max}) throw new Error("Outside the JLCPCB free layer range");
+      if (cfg.rulePreset === multi && layers < 4) throw new Error("Multilayer rules require at least four copper layers");
+      const auto = layers >= 4 && (!cfg.rulePreset || cfg.rulePreset === multi) &&
+        (cfg.previewLayerRules || cfg.layers !== undefined || cfg.costTarget || cfg.rulePreset === multi);
+      const readRules = async () => {
+        const live = await r.pcb_Drc.getCurrentRuleConfiguration();
+        return live?.config ?? live;
+      };
+      const coverage = ${layerCoverage}, verifyRules = ${verifyLayerRules};
+      const hole = ${limits.holeMm.min}, outer = ${limits.viaOuterMm.min}, minima = ${viaMinimaMm};
+      const prepareVias = root => ({
+        target: cfg.costTarget, viaRuleBeforeMm: minima(root), changedValues: (${raiseViaRules})(root, hole, outer)
+      });
+      const plan = auto ? await (${layerRules})(r.pcb_Drc, layers, multi, cfg.rulePreset === multi) : null;
+      if (plan) {
+        out.layerRules = plan.report;
+        out.layerRules.coverage = coverage(plan.original ?? await readRules(), layers);
+        if (cfg.costTarget && plan.config) out.costTarget = prepareVias(plan.config);
+      }
+      await guard();
+      if (cfg.previewLayerRules) {
+        out.layerRules ??= { layers, mode: "not_applicable" };
+        if (cfg.costTarget && !out.costTarget) out.costTarget = prepareVias(JSON.parse(JSON.stringify(await readRules())));
+        await guard();
+        return { __ok: true, result: { ...out, preview: true, copperLayers: currentLayers } };
+      }
+      if (cfg.layers !== undefined && currentLayers !== layers) {
+        out.setCopperLayersOk = await r.pcb_Layer.setTheNumberOfCopperLayers(layers);
       }
       out.copperLayers = await r.pcb_Layer.getTheNumberOfCopperLayers();
+      if (out.copperLayers !== layers || out.setCopperLayersOk === false)
+        throw new Error("Copper layer change failed. Inspect the PCB before retrying.");
+      if (plan?.config) {
+        if (plan.report.mode === "merge" || out.costTarget?.changedValues) {
+          const live = await readRules();
+          if (JSON.stringify(plan.original) !== JSON.stringify(live) ||
+              await r.pcb_Drc.getCurrentRuleConfigurationName() !== plan.report.active)
+            throw new Error("PCB rules changed during setup. Preview the active rules before retrying.");
+          await guard();
+          if (!await r.pcb_Drc.overwriteCurrentRuleConfiguration(plan.config))
+            throw new Error("Multilayer rule update rejected. Inspect the PCB before retrying.");
+          if (out.costTarget?.changedValues && cfg.ruleName) {
+            await guard();
+            await r.pcb_Drc.saveRuleConfiguration(plan.config, cfg.ruleName, true);
+          }
+        }
+        verifyRules(plan.config, await readRules(), true);
+        out.layerRules.verified = true;
+      }
+      await guard();
 
       if (cfg.widthMm && cfg.heightMm) {
         const MM2MIL = 39.37007874;
@@ -1646,7 +1698,10 @@ server.registerTool("pcb_setup_board", {
             .filter(p => p && (p.getState_Layer?.() ?? p.layerId ?? p.layer) === 11)
             .map(p => p.getState_PrimitiveId?.() ?? p.primitiveId)
             .filter(Boolean);
-          if (ids.length) await r[ns].delete(ids);
+          if (ids.length) {
+            await guard();
+            await r[ns].delete(ids);
+          }
           return ids.length;
         };
         const removed = (await delLayer11("pcb_PrimitiveLine")) + (await delLayer11("pcb_PrimitivePolyline")) + (await delLayer11("pcb_PrimitiveArc"));
@@ -1664,6 +1719,7 @@ server.registerTool("pcb_setup_board", {
               ]
             : [x0, y0, "L", x0, y1, x1, y1, x1, y0, x0, y0];
           const poly = r.pcb_MathPolygon.createPolygon(pts);
+          await guard();
           const res = await r.pcb_PrimitivePolyline.create(undefined, 11, poly, 10, false);
           createdOutline = {
             kind: cr > 0 ? "chamfered_polyline" : "rect_polyline",
@@ -1688,6 +1744,7 @@ server.registerTool("pcb_setup_board", {
         const dpNames = new Set(existingDP.map(d => d.differentialPairName || d.name || d).filter(Boolean));
         out.diffPairs = [];
         for (const dp of cfg.diffPairs) {
+          await guard();
           try {
             if (!dpNames.has(dp.name)) {
               const res = await r.pcb_Drc.createDifferentialPair(dp.name, dp.pos, dp.neg);
@@ -1704,7 +1761,7 @@ server.registerTool("pcb_setup_board", {
 
       if (cfg.diffPairLenToleranceMm !== undefined) {
         let baseCfg = null;
-        if (cfg.rulePreset) {
+        if (cfg.rulePreset && cfg.rulePreset !== multi) {
           const preset = await r.pcb_Drc.getRuleConfiguration(cfg.rulePreset).catch(() => null);
           const pForm = (preset?.config || preset)?.Physics?.["Differential Pair"]?.differentialPair?.form;
           if (pForm?.strokeWidthTables && pForm?.diffPairSpacingTables) {
@@ -1719,7 +1776,9 @@ server.registerTool("pcb_setup_board", {
         if (!dpForm) throw new Error("Differential Pair rule form not found in DRC config");
         dpForm.differentailPairLenTolerMax = cfg.diffPairLenToleranceMm;
         dpForm.toleranceUnit = "mm";
+        await guard();
         const ovw = await r.pcb_Drc.overwriteCurrentRuleConfiguration(rootCfg).catch(() => false);
+        if (cfg.ruleName) await guard();
         const savedRule = cfg.ruleName
           ? await r.pcb_Drc.saveRuleConfiguration(rootCfg, cfg.ruleName, true).catch(() => false)
           : false;
@@ -1734,23 +1793,38 @@ server.registerTool("pcb_setup_board", {
       }
 
       if (cfg.costTarget) {
-        const hole = ${limits.holeMm.min}, outer = ${limits.viaOuterMm.min}, minima = ${viaMinimaMm};
-        const live = await r.pcb_Drc.getCurrentRuleConfiguration(), root = live?.config || live;
-        const before = minima(root), changed = (${raiseViaRules})(root, hole, outer);
-        if (changed) {
-          await r.pcb_Drc.overwriteCurrentRuleConfiguration(root);
-          if (cfg.ruleName) await r.pcb_Drc.saveRuleConfiguration(root, cfg.ruleName, true);
+        if (!out.costTarget) {
+          const root = await readRules();
+          out.costTarget = prepareVias(root);
+          if (out.costTarget.changedValues) {
+            await guard();
+            await r.pcb_Drc.overwriteCurrentRuleConfiguration(root);
+            if (cfg.ruleName) {
+              await guard();
+              await r.pcb_Drc.saveRuleConfiguration(root, cfg.ruleName, true);
+            }
+          }
         }
         const after = minima(await r.pcb_Drc.getCurrentRuleConfiguration());
-        out.costTarget = { target: cfg.costTarget, viaRuleBeforeMm: before, viaRuleMm: after, changedValues: changed };
+        out.costTarget.viaRuleMm = after;
         if (!after || after.holeMm < hole - 0.001 || after.outerMm < outer - 0.001)
           throw new Error("The editor did not take the free via rule (reads back " + JSON.stringify(after) + "). PCB not saved.");
       }
 
       if (!verifyClasses) out.allNetClasses = await r.pcb_Drc.getAllNetClasses().catch(() => null);
       out.allDiffPairs = await r.pcb_Drc.getAllDifferentialPairs().catch(() => null);
+      if (plan) {
+        await guard();
+        const finalRules = await readRules();
+        if (plan.config) verifyRules(plan.config, finalRules);
+        out.layerRules.coverage = coverage(finalRules, layers);
+        out.layerRules.current = await r.pcb_Drc.getCurrentRuleConfigurationName();
+        if (await r.pcb_Layer.getTheNumberOfCopperLayers() !== layers)
+          throw new Error("Copper layer count changed during setup. Inspect the PCB before retrying.");
+        await guard();
+      }
       if (cfg.save !== false) {
-        if (verifyClasses) await guard();
+        await guard();
         out.saved = (await r.pcb_Document.save()) === true;
         if (verifyClasses) Object.assign(out, await verifyClasses());
         if (!out.saved) out.error = "PCB save failed. Check the editor before retrying.";

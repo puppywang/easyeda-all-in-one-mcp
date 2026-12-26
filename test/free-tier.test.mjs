@@ -10,6 +10,7 @@ import { WebSocketServer } from "ws";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { makeFlow } from "../pcb-flow/flow.mjs";
+import { MULTI_PRESET, layerCoverage, layerRules, verifyLayerRules } from "../src/layer-rules.mjs";
 import { FREE_TIER, crossesFreeLine, evaluateFreeTier, guardPaidProcess, raiseViaRules, viaMinimaMm } from "../pcb-flow/free-tier.mjs";
 
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -196,6 +197,189 @@ test("costTarget tightens the via rule, verifies it before saving and refuses bo
     assert.match(await call("pcb_setup_board", { costTarget: "jlc_free" }, true), /did not take/);
     assert.equal(state.calls.save, saves);
   });
+});
+
+const twoLayer = "JLCPCB Capability(Two Layers Board)";
+const innerWidth = "copperThickness0.5oz", innerClearance = "copperThicknessInner0.5oz";
+
+function factoryBoard(options = {}) {
+  const state = board({ layers: 2, ...options });
+  const preset = rules(0.2, 0.3);
+  const axes = { row: ["Track", "Via"], column: ["Track", "Via"], unit: "mm" };
+  state.rules.Physics.Track = { copperThickness1oz: { unit: "mm", isSetDefault: true,
+    form: { data: { 1: { minValue: 0.127, defaultValue: 0.254, maxValue: 2.54 } } } } };
+  state.rules.Spacing = { "Safe Spacing": { copperThickness1oz: { ...axes, isSetDefault: true,
+    tables: { 1: { content: [[0.1], [0.16, 0.25]] } } } } };
+  state.rules.Analysis = { enabled: true };
+  preset.Physics.Track = {
+    [innerWidth]: { unit: "mm", form: { strokeWidthMin: 0.089 } },
+    copperThickness1oz: { unit: "mm", form: { strokeWidthMin: 0.102 } },
+  };
+  preset.Spacing = { "Safe Spacing": {
+    [innerClearance]: { ...axes, table: [[0.089], [0.2, 0.3]] },
+    copperThickness1oz: { ...axes, table: [[0.102], [0.14, 0.3]] },
+  } };
+  state.preset = clone(preset);
+  state.name = twoLayer;
+  state.r.pcb_Drc.getCurrentRuleConfigurationName = async () => state.name;
+  state.r.pcb_Drc.getRuleConfiguration = async name => {
+    assert.equal(name, MULTI_PRESET);
+    return { config: clone(state.preset) };
+  };
+  return state;
+}
+
+test("preview of factory rules changes nothing, even with save, layers and via upgrades requested", async () => {
+  const state = factoryBoard({ hole: 0.2, outer: 0.3 }), original = clone(state.rules);
+  await withServer(state, async call => {
+    const view = await call("pcb_setup_board", { previewLayerRules: true, layers: 4, costTarget: "jlc_free", save: true });
+    assert.equal(view.copperLayers, 2);
+    assert.equal(view.layerRules.mode, "merge");
+    assert.deepEqual(view.layerRules.added, [innerWidth, innerClearance]);
+    assert.equal(view.costTarget.changedValues, 4);
+    assert.equal(state.layers, 2);
+    assert.deepEqual(state.rules, original);
+    assert.deepEqual([state.calls.overwrite, state.calls.save], [0, 0]);
+    assert.equal((await call("pcb_setup_board", { previewLayerRules: true })).layerRules.mode, "not_applicable");
+  });
+});
+
+test("two to four layers combines free vias and factory tables in one write and is repeatable", async () => {
+  const state = factoryBoard({ hole: 0.2, outer: 0.3 });
+  await withServer(state, async call => {
+    const args = { layers: 4, costTarget: "jlc_free" };
+    const out = await call("pcb_setup_board", args);
+    assert.equal(out.layerRules.verified, true);
+    assert.equal(out.layerRules.tightened, 4);
+    assert.equal(out.saved, true);
+    assert.equal(state.layers, 4);
+    assert.equal(state.rules.Physics.Track[innerWidth].isSetDefault, false);
+    assert.equal(state.rules.Physics.Track[innerWidth].form.data[1].minValue, 0.127);
+    assert.deepEqual(state.rules.Spacing["Safe Spacing"][innerClearance].tables[1].content, [[0.1], [0.2, 0.3]]);
+    assert.deepEqual(state.rules.Spacing["Safe Spacing"].copperThickness1oz.tables[1].content, [[0.102], [0.16, 0.3]]);
+    assert.deepEqual(viaMinimaMm(state.rules), { holeMm: 0.3, outerMm: 0.5 });
+    assert.equal((await call("pcb_setup_board", args)).layerRules.mode, "already_compatible");
+    assert.equal(state.calls.overwrite, 1);
+  });
+});
+
+test("custom rules are preserved by default, and explicit multilayer use keeps stricter vias and tolerances", async () => {
+  const state = factoryBoard({ layers: 4, hole: 0.4, outer: 0.65 });
+  state.name = "custom";
+  await withServer(state, async call => {
+    const first = await call("pcb_setup_board", { layers: 4, save: false });
+    assert.equal(first.layerRules.mode, "preserved");
+    assert.deepEqual([state.calls.overwrite, state.calls.save], [0, 0]);
+    const merged = await call("pcb_setup_board", { rulePreset: MULTI_PRESET, diffPairLenToleranceMm: 60 });
+    assert.equal(merged.diffPairLenToleranceUpdated, true);
+    assert.equal(merged.layerRules.verified, true);
+    assert.deepEqual(viaMinimaMm(state.rules), { holeMm: 0.4, outerMm: 0.65 });
+    const again = await call("pcb_setup_board", { previewLayerRules: true });
+    assert.equal(again.layerRules.mode, "preserved");
+    assert.deepEqual(again.layerRules.coverage, { innerTrack: true, innerSpacing: true });
+  });
+});
+
+test("custom board preview reports pending via changes without opting into a routing merge", async () => {
+  const state = board({ layers: 4, hole: 0.2, outer: 0.3 });
+  state.r.pcb_Drc.getCurrentRuleConfiguration = async () => state.rules;
+  await withServer(state, async call => {
+    const preview = await call("pcb_setup_board", { costTarget: "jlc_free", previewLayerRules: true });
+    assert.equal(preview.layerRules.mode, "preserved");
+    assert.equal(preview.costTarget.changedValues, 4);
+    assert.deepEqual(viaMinimaMm(state.rules), { holeMm: 0.2, outerMm: 0.3 });
+    assert.deepEqual([state.calls.overwrite, state.calls.save], [0, 0]);
+  });
+});
+
+test("existing single-layer and two-layer boards skip routing changes, invalid requests fail early", async () => {
+  const state = factoryBoard({ layers: 1 });
+  await withServer(state, async call => {
+    assert.equal((await call("pcb_setup_board", { save: false })).copperLayers, 1);
+    assert.equal((await call("pcb_setup_board", { layers: 2 })).copperLayers, 2);
+    assert.match(await call("pcb_setup_board", { layers: 3 }, true), /Invalid copper layer count/);
+    assert.match(await call("pcb_setup_board", { rulePreset: MULTI_PRESET }, true), /at least four/);
+    assert.deepEqual([state.calls.overwrite, state.calls.save], [0, 1]);
+  });
+});
+
+test("readback checks the actual rule name and detects damage outside routing before save", async () => {
+  const state = factoryBoard(), write = state.r.pcb_Drc.overwriteCurrentRuleConfiguration;
+  state.r.pcb_Drc.overwriteCurrentRuleConfiguration = async c => { state.name = "custom 4"; return write(c); };
+  await withServer(state, async call => {
+    const result = await call("pcb_setup_board", { layers: 4 });
+    assert.equal(result.layerRules.active, twoLayer);
+    assert.equal(result.layerRules.current, "custom 4");
+    delete state.rules.Physics.Track[innerWidth];
+    state.r.pcb_Drc.overwriteCurrentRuleConfiguration = async c => { await write(c); delete state.rules.Analysis; return true; };
+    assert.match(await call("pcb_setup_board", { rulePreset: MULTI_PRESET }, true), /readback mismatch.*Analysis/);
+    assert.equal(state.calls.save, 1);
+  });
+});
+
+test("changed PCB, failed layer switch, stale rules and refused overwrites stop before saving", async () => {
+  const state = factoryBoard(), r = state.r;
+  await withServer(state, async call => {
+    const run = () => call("pcb_setup_board", { layers: 4 }, true);
+    const current = r.dmt_SelectControl.getCurrentDocumentInfo;
+    let n = 0;
+    r.dmt_SelectControl.getCurrentDocumentInfo = async () => ({ ...await current(), uuid: String(n++) });
+    assert.match(await run(), /Active PCB changed/);
+    assert.equal(state.layers, 2);
+    r.dmt_SelectControl.getCurrentDocumentInfo = current;
+    r.pcb_Layer.setTheNumberOfCopperLayers = async () => true;
+    assert.match(await run(), /Copper layer change failed/);
+    r.pcb_Layer.setTheNumberOfCopperLayers = async () => { state.layers = 4; state.rules.Analysis.enabled = false; return true; };
+    assert.match(await run(), /rules changed during setup/);
+    assert.equal(state.calls.overwrite, 0);
+    r.pcb_Drc.overwriteCurrentRuleConfiguration = async () => false;
+    assert.match(await run(), /update rejected/);
+    assert.equal(state.calls.save, 0);
+  });
+});
+
+test("legacy and table presets convert units and preserve distinct per-layer overrides", async () => {
+  const state = factoryBoard(), original = clone(state.rules);
+  state.preset.Physics.Track[innerWidth] = { unit: "mil", form: { data: { 1: { minValue: 12 } } } };
+  const gap = state.preset.Spacing["Safe Spacing"][innerClearance];
+  gap.unit = "mil";
+  gap.tables = { 1: { content: [[6], [8, 10]] } };
+  delete gap.table;
+  state.rules.Physics.Track.copperThickness1oz.form.data[2] = { minValue: 0.4, defaultValue: 0.5, maxValue: 1 };
+  const { config } = await layerRules(state.r.pcb_Drc, 6, MULTI_PRESET);
+  assert.equal(config.Physics.Track[innerWidth].form.data[1].defaultValue, 12 * 0.0254);
+  assert.equal(config.Physics.Track[innerWidth].form.data[2].minValue, 0.4);
+  assert.equal(config.Spacing["Safe Spacing"][innerClearance].tables[1].content[0][0], 6 * 0.0254);
+  assert.equal(layerCoverage(config, 2), null);
+  assert.deepEqual(layerCoverage(original, 4), { innerTrack: false, innerSpacing: false });
+  assert.deepEqual(layerCoverage(config, 6), { innerTrack: true, innerSpacing: true });
+  assert.throws(() => verifyLayerRules(config, original), /readback mismatch/);
+});
+
+test("unsafe units, missing presets, axes and conflicting track maximums fail preflight", async () => {
+  const state = factoryBoard(), plan = () => layerRules(state.r.pcb_Drc, 4, MULTI_PRESET);
+  const gap = state.preset.Spacing["Safe Spacing"][innerClearance];
+  gap.unit = "inch";
+  await assert.rejects(plan(), /Unsupported rule unit/);
+  gap.unit = "mm";
+  gap.column.reverse();
+  await assert.rejects(plan(), /Incompatible spacing axes/);
+  gap.column.reverse();
+  state.preset.Physics.Track[innerWidth].form.strokeWidthMin = 4;
+  await assert.rejects(plan(), /track maximum/);
+  delete state.preset.Physics.Track[innerWidth];
+  await assert.rejects(plan(), /Missing multilayer/);
+});
+
+test("missing axes or an unreadable spacing cell cannot report complete inner tables", async () => {
+  const state = factoryBoard();
+  const { config } = await layerRules(state.r.pcb_Drc, 4, MULTI_PRESET);
+  const gap = config.Spacing["Safe Spacing"][innerClearance];
+  gap.tables[1].content[1][1] = null;
+  assert.equal(layerCoverage(config, 4).innerSpacing, false);
+  gap.tables[1].content[1][1] = 0.3;
+  delete gap.row;
+  assert.equal(layerCoverage(config, 4).innerSpacing, false);
 });
 
 test("the DRC gate reports cost beside the fab limits without changing pass", async () => {

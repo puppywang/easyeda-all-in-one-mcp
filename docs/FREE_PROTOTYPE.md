@@ -9,6 +9,28 @@ DRC 和工厂参数回答“能不能做”，不回答“要不要加钱”。�
 3. **检查**：`pcb_free_check` 只读当前 PCB，不上传设计。`pcb_flow_drc_gate` 也会附上同样的结果 `freeTier`，但不影响 `pass`。
 4. **下单**：`pcb_order_jlc` 的结果最前面是 `freeCheck`。生成下单链接时编辑器会把设计上传到嘉立创，所以应先跑第 3 步。
 
+## 四层板如何沿用已有规则
+
+在当前 PCB 上先预览，确认后再设置层数。下面两次调用都保留原板框。
+
+```js
+pcb_setup_board({ layers: 4, costTarget: "jlc_free", previewLayerRules: true })
+pcb_setup_board({ layers: 4, costTarget: "jlc_free", save: true })
+```
+
+预览只读。返回的 `copperLayers` 是当前层数，`layerRules.layers` 是目标层数。实际执行时，指定四层及以上或在已有多层板上指定 `costTarget` 会检查当前规则。嘉立创双层和多层通用预设可自动合并。工具读取多层预设的线宽与安全间距，按当前表格和单位逐项取更严格的下限。缺失的 0.5 oz 线宽和内层间距表从现有默认表复制，保留默认选择，不替换过孔、差分对和分析配置。免费档的过孔调整另计在 `costTarget.changedValues`。
+
+| `layerRules.mode` | 含义 |
+|---|---|
+| `merge` | `added` 列出新增表，`tightened` 统计收紧的数值。预览时是计划，执行后看 `verified` 和 `saved`。 |
+| `already_compatible` | 路由表无需修改。仍会处理另行指定的过孔、板框等选项。 |
+| `preserved` | 自定义或未识别的规则集保留原路由表。可在预览中显式传入 `rulePreset: "JLCPCB Capability(Multiple Layers Board)"` 核对差异，再决定是否合并。 |
+| `not_applicable` | 本次预览不涉及自动多层合并，例如目标为双层。 |
+
+编辑器可能在写入后自动产生自定义名称。`layerRules.active` 是初始名称，`current` 是执行后的读回名称。未修改新建工程的全局默认设置。重新打开 PCB 后，可用 `pcb_flow_drc_gate` 的 `rules: true` 核对 `rules.layerCoverage`。两个布尔值只反映表的存在和基本可读性，实际布线仍需核对叠层、铜厚、网络指定规则以及 DRC。免费档检查独立于 DRC。
+
+遇到预设格式不兼容、切换文档或写入后读回不一致，工具会停止。若已开始修改，请先检查当前 PCB 和未保存的更改，再决定是否重试。
+
 ## 结论的含义
 
 | `verdict` | 含义 |
