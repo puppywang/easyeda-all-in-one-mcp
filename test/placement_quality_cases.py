@@ -15,7 +15,7 @@ from free_router.dsn import read_dsn
 from free_router.model import Board, Comp, Pad, Seg, Via
 from free_router.optimize import load_fixture, write_candidate
 from layout_quality import (Planner, clock_copper, layer_use, pair_copper, pair_regressions,
-                            projected, quality_decision, review_reasons, summarize_seeds,
+                            projected, quality_decision, repeated_returns, review_reasons, summarize_seeds,
                             verify_poses, worst_pair_copper)
 from placement_clusters import load_cost, pack, repack, settle_signals
 from placement_interfaces import align_interfaces, protected_pairs
@@ -148,6 +148,34 @@ def seed(n):
 
 
 class QualityTests(unittest.TestCase):
+    def test_repeat_summary_keeps_distinct_sites_planes_and_seed_counts(self):
+        def point(x, **kw):
+            return {**dict(net="DATA", need="cap", refs=["A/GND", "B/VCC"], layers=["Top", "Bottom"],
+                           at=[x, 4], nearest_mil=190, cap="C1", limit_mil=150, missing=True), **kw}
+
+        seeds = [
+            dict(seed=2, ok=True, paths=[point(65, cap="C3"), point(65), point(580, missing=False)]),
+            dict(seed=1, ok=True, paths=[point(0), point(580)]),
+            dict(seed=3, ok=True, paths=[point(130), point(581, refs=["A/GND", "B/AUX"])]),
+            dict(seed=4, ok=False, paths=[point(582)]),
+        ]
+        repeat = repeated_returns(seeds)
+        self.assertEqual(len(repeat), 1)
+        self.assertEqual(repeat[0]["seeds"], [1, 2])
+        self.assertEqual(repeat[0]["observations"], 3)
+        self.assertEqual(repeat[0]["nearestCapacitors"], ["C1", "C3"])
+        self.assertEqual(repeat, repeated_returns(seeds[::-1]))
+        self.assertEqual(repeated_returns(seeds[:1]), [])
+
+    def test_repeat_summary_handles_missing_return_vias_and_unknown_distance(self):
+        path = dict(net="CLK", need="via", refs=["A/GND", "B/GND"], layers=["Top", "Bottom"],
+                    at=[-50, -30], nearest_mil=None, limit_mil=100, missing=True)
+        item, = repeated_returns([dict(seed=n, ok=True, paths=[path]) for n in (1, 2)])
+        self.assertEqual(item["missingNeighborCount"], 2)
+        self.assertIsNone(item["nearestMaxMil"])
+        self.assertEqual(item["nearestCapacitors"], [])
+        self.assertEqual(item["centerMil"], [-50, -30])
+
     def test_clock_channel_propagates_clearance_and_stops_at_locked_neighbors(self):
         b = example()
         osc = b.comps["Y1"]

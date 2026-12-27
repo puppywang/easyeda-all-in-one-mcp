@@ -68,6 +68,7 @@ pcb_flow_verify_moves({
 | `seeds[].clockCopper` | 完整报告按网络列出铜长、线段 `[x1, y1, x2, y2, width, layer]` 和过孔 `[x, y, diameter, drill]`，坐标与线径用编辑器的 mil 单位。 |
 | `projectedMissingAtOriginalVias` | 把新电容位置套到旧过孔上的估算，仅用于选点。 |
 | `returnMissing`、`returnChecked`、`returnWorst` | 从各轮新布线重新计算的平均缺失数、平均检查数和单轮最大缺失数。每个换层点的网络名、位置、参考平面和最近回流元件记录在 `seeds[].paths`。 |
+| `repeatedReturnCount`、`repeatedReturns` | 至少两轮成功布线都提示回流缺失的位置。按网络、走线层、参考面和所需元件分组，同组任意两点相距不超过检查半径的一半。MCP 摘要列出前三组，完整报告列出全部。先看出现轮数，再看附近是否有回流元件及最远距离。`centerMil` 是观测点中心，供定位复核。 |
 | `layerUse` | 对显式指定走线层的网络，列出实际走线层、总长度、过孔数和超出允许范围的层。 |
 | `seeds[].pairCopper`、`worstPairCopper` | 每对差分网络在各轮的正负两侧平面铜长、焊盘数、总长差和最差轮次。包含分支。正负两侧焊盘数相同时，如果最差总长差超过该对的预算并较原布局恶化，会否决候选。两侧焊盘数不同的网络只报告这项观察值。总铜长差用于发现绕路，端到端时延需另测。 |
 | `failedSeeds`、`reasons` | 缺失轮次、超时、未布通、违规、焊盘不符、层限制不符或质量退步的原因。 |

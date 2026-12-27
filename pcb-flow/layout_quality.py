@@ -59,6 +59,47 @@ def return_summary(paths):
             "byNet": dict(Counter(r["net"] for r in missing))}
 
 
+def repeated_returns(seeds):
+    """Group nearby missing return paths from distinct successful seeds.
+
+    Require all members of a group to be close, so a chain of nearby vias
+    cannot turn two separate crossings of one net into a single location.
+    """
+    groups = defaultdict(list)
+    for seed in sorted(seeds, key=lambda s: s["seed"]):
+        if not seed["ok"]:
+            continue
+        for path in sorted(seed["paths"], key=lambda p: tuple(p["at"])):
+            if not path["missing"]:
+                continue
+            key = (path["net"], path["need"], tuple(path["layers"]), tuple(path["refs"]), path["limit_mil"])
+            radius = path["limit_mil"] / 2
+            candidates = [(max(math.dist(path["at"], q["at"]) for _, q in cluster), index)
+                          for index, cluster in enumerate(groups[key])]
+            if not candidates or min(candidates)[0] > radius:
+                groups[key].append([])
+                index = len(groups[key]) - 1
+            else:
+                _, index = min(candidates)
+            groups[key][index].append((seed["seed"], path))
+    result = []
+    for (net, need, layers, refs, limit), clusters in groups.items():
+        for cluster in clusters:
+            ids = sorted({i for i, _ in cluster})
+            if len(ids) < 2:
+                continue
+            points = [p for _, p in cluster]
+            gaps = [p["nearest_mil"] for p in points if p["nearest_mil"] is not None]
+            center = [round(sum(p["at"][axis] for p in points) / len(points), 2) for axis in (0, 1)]
+            result.append({"net": net, "need": need, "layers": layers, "refs": refs, "seeds": ids,
+                           "centerMil": center, "observations": len(points), "limitMil": limit,
+                           "nearestCapacitors": sorted({p["cap"] for p in points if p.get("cap")}),
+                           "missingNeighborCount": len(points) - len(gaps),
+                           "nearestMinMil": min(gaps, default=None), "nearestMaxMil": max(gaps, default=None)})
+    return sorted(result, key=lambda v: (-len(v["seeds"]), -v["missingNeighborCount"],
+                                        -(v["nearestMaxMil"] or 0), v["net"], v["centerMil"]))
+
+
 def projected(board, paths):
     # Via-only requests cannot be solved by moving a capacitor.
     caps = [c for c in board.comps.values() if c.is_two_pin and
@@ -480,6 +521,7 @@ def review(directory):
                      "bodySpacing": body_spacing(board),
                      "decoupling": frozen[0], "clocks": frozen[1], "placementCheck": proof,
                      "seeds": seeds, "mean": summarize_seeds(seeds, expected), "worstPairCopper": worst_pair_copper(seeds),
+                     "repeatedReturns": repeated_returns(seeds),
                      "illegal": c.get("illegal", {}), "constraintMil": c.get("constraint_mil", 0),
                      "preExisting": c.get("actual", {}).get("pre_existing", 0)})
     for row in rows[1:]:

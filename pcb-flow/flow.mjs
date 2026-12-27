@@ -955,7 +955,10 @@ async function optimizeResult(outDir, qualityReview) {
       if (id || existsSync(join(outDir, name + ".json")))
         writeFileSync(join(outDir, name + ".json"), JSON.stringify(moves(id), null, 2));
     }
-    const rows = full.rows.map(({ id, frozenPins, bodySpacing, mean, seeds, reasons }) => ({ id, frozenPins, bodySpacing, mean, reasons,
+    const rows = full.rows.map(({ id, frozenPins, bodySpacing, mean, seeds, reasons, repeatedReturns = [] }) => ({
+      id, frozenPins, bodySpacing, mean, reasons, repeatedReturnCount: repeatedReturns.length,
+      repeatedReturns: repeatedReturns.slice(0, 3).map(({ net, need, centerMil, seeds, limitMil, nearestMaxMil }) =>
+        ({ net, need, centerMil, seeds, limitMil, nearestMaxMil })),
       failedSeeds: seeds.filter(s => !s.ok).map(s => ({ seed: s.seed, reasons: s.reasons })) }));
     review = { file, stage: full.stage, expectedSeeds: full.expectedSeeds, eligible: full.eligible,
       routingWinner: full.decision.routingWinner, rows };
