@@ -31,6 +31,10 @@ pcb_setup_board({ layers: 4, costTarget: "jlc_free", save: true })
 
 遇到预设格式不兼容、切换文档或写入后读回不一致，工具会停止。若已开始修改，请先检查当前 PCB 和未保存的更改，再决定是否重试。
 
+## 已铺铜的板子如何重布线
+
+先用 `pcb_flow_autoroute({ workDir, doImport: false })` 生成独立结果。编辑器导出的 DSN 已含铺铜时，工具按网络和层识别已有区域，保留原始多边形、分离的铜岛和避让窗口。仅为缺失的网络和层组合补充 floorplan 矩形。默认 `solid` 模式仍将对应内层设为电源层。核对 `incomplete`、`clearanceViolations`、`kernelState` 和 `importGate` 后再判断候选结果能否使用。原 PCB 的 DRC 与离线候选结果分开检查。
+
 ## 结论的含义
 
 | `verdict` | 含义 |

@@ -19,6 +19,58 @@ function run(source){
     env:{...process.env,OMP_NUM_THREADS:'1',OPENBLAS_NUM_THREADS:'1',MKL_NUM_THREADS:'1'}
   }).trim();
 }
+const poured = String.raw`
+dsn = '''(pcb "saved (test)"
+  (parser (string_quote "))
+  (structure
+    (layer Inner1 (type signal))
+    (layer Inner2 (type signal))
+    (layer BottomLayer (type signal))
+    (plane GND (polygon Inner1 0 1 2 3 4 5 6) (window (polygon Inner1 0 1 2 2 3 3 2)))
+    (plane "GND" (polygon BottomLayer 0 1 2 3 4 5 6))
+    (plane GND (polygon BottomLayer 0 7 8 9 10 11 12))
+  )
+  (placement)
+  (network (net "GND" (pins J1-1)))
+)'''
+base = dict(board_half_x=20, board_half_y=10, pours=[dict(net="GND", layers=[15,2])])
+`;
+test('existing plane islands and windows survive and inner layers stay reserved',()=>{
+  assert.equal(run(poured+String.raw`
+t, info = m.declare_planes(dsn, base)
+assert t == dsn.replace('Inner1 (type signal)', 'Inner1 (type power)')
+assert info == ['GND@Inner1 (power)', 'GND@BottomLayer']
+assert m.declare_planes(t, base)[0] == t
+assert m.declare_planes(dsn, {**base, 'dsn_planes':'shared'})[0] == dsn
+assert m.declare_planes(dsn, {**base, 'dsn_planes':'off'}) == (dsn, [])
+print("ok")
+`),'ok');
+});
+test('a partially poured board receives only missing net-layer pairs',()=>{
+  assert.equal(run(poured+String.raw`
+base['pours'].append(dict(net="+3V3",layers=[16]))
+s, _ = m.declare_planes(dsn,base)
+assert s.count('(plane ') == 4
+assert s.count('(plane +3V3 (polygon Inner2 ') == 1 and 'Inner2 (type power)' in s
+assert m.declare_planes(s,base)[0] == s
+compact = ' '.join(dsn.split())
+merged, _ = m.declare_planes(compact,base)
+structure, = m._layer_scope_tree(merged).children_named('structure')
+assert len(structure.children_named('plane')) == 4
+print("ok")
+`),'ok');
+});
+test('an unrecognized exported plane fails before falling back to a rectangle',()=>{
+  assert.equal(run(poured+String.raw`
+try:
+    m.declare_planes(dsn.replace('(polygon Inner1','(unknown Inner1'),base)
+except ValueError as exc:
+    assert "exported DSN plane" in str(exc)
+else:
+    raise AssertionError("an unsupported plane was ignored")
+print("ok")
+`),'ok');
+});
 test('without explicit layers DSN bytes are unchanged',()=>{
   assert.equal(run(String.raw`
 s='  opaque legacy input\n'

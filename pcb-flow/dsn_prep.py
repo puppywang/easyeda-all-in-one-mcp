@@ -49,10 +49,27 @@ def dsn_offset(spec):
     return values
 
 
+def _exported_planes(text):
+    """Identify editor-owned planes without flattening islands or their clearance windows."""
+    if not re.search(r"\(\s*plane\s", text, re.I):
+        return set(), None
+    structures = _layer_scope_tree(text).children_named("structure")
+    if len(structures) != 1:
+        raise ValueError("Expected one structure scope for exported DSN planes")
+    result = set()
+    for plane in structures[0].children_named("plane"):
+        shapes = [s for s in plane.children if s.head in ("polygon", "rect", "circle", "path")]
+        if len(plane.atoms) < 2 or not shapes or any(len(s.atoms) < 2 for s in shapes):
+            raise ValueError("Cannot identify an exported DSN plane's net and layer")
+        net = plane.atoms[1].strip("'")
+        result.update((net, shape.atoms[1].strip("'")) for shape in shapes)
+    return result, structures[0].end - 1
+
+
 def declare_planes(t, spec):
     """Declare floorplan "pours" as Specctra planes, so the router connects their nets with a short stub + via
-    instead of routing them as long signal traces. EasyEDA exports every copper layer as a plain signal layer
-    and no (plane ...), which made Freerouting route GND / +3V3 like any other net.
+    instead of routing them as long signal traces. A populated board can already
+    export planes. Reuse those polygons and only synthesize missing net/layer pairs.
 
     floorplan.json "dsn_planes": "solid" (default) also marks an inner layer that holds a pour as (type power),
     keeping the plane free of signal traces; "shared" declares the planes but leaves the layers routable;
@@ -67,6 +84,7 @@ def declare_planes(t, spec):
     cx, cy = spec.get("board_center_x", 0), spec.get("board_center_y", 0)
     dx, dy = dsn_offset(spec)
     layer_names = set(re.findall(r"\(layer (\S+)\s*\(type", t))
+    exported, structure_end = _exported_planes(t)
     planes, done = [], []
     for p in pours:
         x0, x1 = p.get("x0", cx - hx) + dx, p.get("x1", cx + hx) + dx
@@ -75,17 +93,24 @@ def declare_planes(t, spec):
             lay = _dsn_layer_name(lid)
             if lay not in layer_names:
                 continue
+            if (p["net"], lay) in exported:
+                if (p["net"], lay) not in done:
+                    done.append((p["net"], lay))
+                continue
             planes.append(f"    (plane {p['net']} (polygon {lay} 0 {x0} {y0} {x1} {y0} {x1} {y1} {x0} {y1} {x0} {y0}))\n")
             done.append((p["net"], lay))
-    if not planes:
+    if not done:
         return t, []
+    if planes:
+        if structure_end is None:
+            # Retain the original EasyEDA formatting on boards without planes.
+            i = t.find("\n  (placement")
+            structure_end = t.rfind("\n", 0, t.rfind(")", 0, i)) + 1
+        t = t[:structure_end] + "".join(planes) + t[structure_end:]
     if mode == "solid":
         for _, lay in done:
             if lay.startswith("Inner"):  # top/bottom pours share the layer with the parts' pads
                 t = re.sub(rf"(\(layer {re.escape(lay)}\s*\(type )signal\)", r"\1power)", t, count=1)
-    i = t.find("\n  (placement")
-    j = t.rfind("\n", 0, t.rfind(")", 0, i)) + 1  # line holding the closing paren of (structure ...)
-    t = t[:j] + "".join(planes) + t[j:]
     return t, [f"{net}@{lay}{' (power)' if mode == 'solid' and lay.startswith('Inner') else ''}" for net, lay in done]
 
 
@@ -205,7 +230,10 @@ class _LayerScope:
 
 
 def _layer_scope_tree(text):
-    """Only used for explicit layer rules; untouched legacy input takes no new parse path."""
+    """Read scoped DSN records for explicit layer rules and exported planes."""
+    # The lone quote in EasyEDA's (string_quote ") declares a delimiter.
+    # Mask that one character in the parser input, preserving edit offsets.
+    text = re.sub(r'(\(string_quote\s+)"(\s*\))', r'\1_\2', text, count=1, flags=re.I)
     roots, stack = [], []
     token_rx = re.compile(r'"(?:\\.|[^"\\])*"|[()]|[^\s()]+')
     for match in token_rx.finditer(text):
