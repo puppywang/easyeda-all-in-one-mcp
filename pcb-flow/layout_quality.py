@@ -59,6 +59,27 @@ def return_summary(paths):
             "byNet": dict(Counter(r["net"] for r in missing))}
 
 
+def return_by_net(seeds):
+    """Count crossings and affected seeds even when the via moves between trials."""
+    counts = {}
+    for seed in seeds:
+        if not seed["ok"]:
+            continue
+        missing = Counter()
+        for point in seed["paths"]:
+            net = point["net"]
+            row = counts.setdefault(net, dict(net=net, checked=0, missing=0, worst=0, affectedSeeds=[]))
+            row["checked"] += 1
+            if point["missing"]:
+                missing[net] += 1
+        for net, hits in missing.items():
+            row = counts[net]
+            row["missing"] += hits
+            row["worst"] = max(row["worst"], hits)
+            row["affectedSeeds"].append(seed["seed"])
+    return sorted(counts.values(), key=lambda v: (-v["missing"], -len(v["affectedSeeds"]), v["net"]))
+
+
 def repeated_returns(seeds):
     """Group nearby missing return paths from distinct successful seeds.
 
@@ -407,6 +428,23 @@ def trace_geometry(board, nets):
     return result
 
 
+def missing_signal_copper(record):
+    """Zero-length clocks and pairs can mean an incomplete SES or omitted protected wires.
+    Never score absent data as a shorter path, even if the router reported success.
+    """
+    signals = set(record["clockCopper"])
+    for pair in record["pairCopper"]:
+        for side, count in (("p", "padsP"), ("n", "padsN")):
+            if pair[count] >= 2:
+                signals.add(pair[side])
+    copper = {**record["clockCopper"], **record["pairTraces"]}
+
+    def routed(net):
+        return any(math.dist(s[:2], s[2:4]) > 0 for s in copper.get(net, {}).get("segments", ()))
+
+    return sorted(net for net in signals if not routed(net))
+
+
 def copper_summary(board, clocks):
     si = run_si(board)
     if not si["enabled"]:
@@ -438,6 +476,9 @@ def inspect_seed(folder, fixture, row, clocks, refs, offset, named):
         record.update(copper_summary(routed, clocks))
         pair_nets = {pair[side] for pair in record["pairCopper"] for side in ("p", "n")}
         record["pairTraces"] = trace_geometry(routed, pair_nets)
+        missing = missing_signal_copper(record)
+        if missing:
+            reasons.append("missing clock or differential copper in SES: " + ", ".join(missing))
         wrong = [n for n, entry in record["layerUse"].items() if entry["outside"]]
         if wrong:
             reasons.append("routed outside requested layers: " + ", ".join(wrong))
@@ -556,7 +597,7 @@ def review(directory):
                      "bodySpacing": body_spacing(board),
                      "decoupling": frozen[0], "clocks": frozen[1], "placementCheck": proof,
                      "seeds": seeds, "mean": summarize_seeds(seeds, expected), "worstPairCopper": worst_pair_copper(seeds),
-                     "repeatedReturns": repeated_returns(seeds),
+                     "repeatedReturns": repeated_returns(seeds), "returnByNet": return_by_net(seeds),
                      "illegal": c.get("illegal", {}), "constraintMil": c.get("constraint_mil", 0),
                      "preExisting": c.get("actual", {}).get("pre_existing", 0)})
     for row in rows[1:]:

@@ -14,8 +14,8 @@ if os.environ.get("FREE_ROUTER_HOME"):
 from free_router.dsn import read_dsn
 from free_router.model import Board, Comp, Pad, Seg, Via
 from free_router.optimize import load_fixture, write_candidate
-from layout_quality import (Planner, layer_use, pair_copper, pair_regressions,
-                            projected, quality_decision, repeated_returns, review_reasons, summarize_seeds,
+from layout_quality import (Planner, layer_use, missing_signal_copper, pair_copper, pair_regressions,
+                            projected, quality_decision, repeated_returns, return_by_net, review_reasons, summarize_seeds,
                             trace_geometry, verify_poses, worst_pair_copper)
 from placement_clusters import finish_clearance, load_cost, pack, repack, settle_signals, switch_target
 from placement_interfaces import align_interfaces, path_offset, protected_pairs
@@ -148,6 +148,30 @@ def seed(n):
 
 
 class QualityTests(unittest.TestCase):
+    def test_per_net_crossings_follow_moving_vias_and_skip_failed_seeds(self):
+        def data(n, *points, ok=True):
+            return dict(seed=n, ok=ok, paths=[dict(net=net, missing=bad) for net, bad in points])
+        samples = [data(1, ("CLK", True), ("CLK", True), ("B", False)),
+                   data(2, ("B", False), ("CLK", False), ("CLK", True)),
+                   data(3, ("B", True), ok=False)]
+        self.assertEqual(return_by_net(samples), [
+            dict(net="CLK", checked=4, missing=3, affectedSeeds=[1, 2], worst=2),
+            dict(net="B", checked=2, missing=0, affectedSeeds=[], worst=0)])
+        self.assertEqual(return_by_net([]), [])
+
+    def test_missing_signal_copper_cannot_be_counted_as_a_shorter_path(self):
+        wire = dict(segments=[[1, 2, 1, 4, 5, "Top"]])
+        data = dict(clockCopper={"CLK": wire}, pairCopper=[dict(p="D+", n="D-", padsP=2, padsN=3)],
+                    pairTraces={"D+": wire, "D-": wire})
+        self.assertEqual(missing_signal_copper(data), [])
+        data["clockCopper"]["CLK"] = dict(vias=[[1, 2, 24, 12]], segments=[])
+        data["pairTraces"]["D-"] = dict(segments=[[1, 2, 1, 2, 5, "Top"]])
+        self.assertEqual(missing_signal_copper(data), ["CLK", "D-"])
+        data["pairCopper"][0]["padsN"] = 1
+        self.assertEqual(missing_signal_copper(data), ["CLK"])
+        del data["pairTraces"]["D+"]
+        self.assertEqual(missing_signal_copper(data), ["CLK", "D+"])
+
     def test_final_clearance_respects_lock_budget_pin_limit_and_existing_guards(self):
         b = example()
         b.source["spec"]["clearance"] = 18
