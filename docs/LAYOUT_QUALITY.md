@@ -1,0 +1,66 @@
+# 布局与回流复核
+
+已有布线的 PCB 可以先生成候选，再对照相同布线顺序下的原布局，检查供电、时钟和换层回流。在分析和验证阶段，工具只写本地工作目录。应用移动会清除原有布线和铺铜，需要单独决策。
+
+## 从已布线的板生成候选
+
+依赖 free-router Python 包、NumPy 和 Freerouting。安装方式见 README。工作目录需要 `floorplan.json`，其中的参考平面和网络名应与板子一致。离线模式从 `work/` 读取 `board.json`、`tracks.json`、`sch.json` 和原始 DSN。优先用 `analyze.dsn`，再尝试 `route_raw.dsn` 和 `optimize_raw.dsn`。需要更新快照时，在确认编辑器正打开目标 PCB 后设置 `refresh: true`。
+
+```js
+pcb_flow_analyze({
+  workDir, refresh: false, whatif: false,
+  qualityPlan: { maxMoves: 24, lock: ["J1", "SW1"], balanceSpacing: true }
+})
+```
+
+- `qualityPlan.run` 给出分析编号。完整数据位于 `work/analysis/<run>/quality-plan.json`。
+- `clock` 成组移动晶振和负载电容，优先保持信号脚顺序。`supply` 继续把去耦电容移近原供电引脚。`returns` 额外考虑原板的换层点。无改善或完全相同的候选会省略。
+- 可以给 `qualityPlan.startMoves` 传入一份已有移动清单，例如 `pcb_flow_optimize` 的 `bestMoves`。工具先检查锁定器件、通孔、禁布区、器件重叠、电气距离和已接受的约束。合法清单会作为 `start` 候选，所有版本都受 `maxMoves` 总数限制。不要同时传外层 `moves` 或 `preroute: true`，两者都会让原有铜线失效。
+- `balanceSpacing: true` 在已有候选上尝试小幅平移，生成 `spaced`。仅调整移动清单中的器件，保留朝向和所在面。器件包围盒之间的硬检查采用 free-router 的 8 mil 下限，`floorplan.clearance` 是布局器的间距优化目标。`bodySpacing` 报告目标、最小距离、低于目标的器件对数和累计差额。它与铜箔安全间距分别计算。
+
+## 实际重布线
+
+从上一轮结果的 `qualityPlan.candidates` 中选择存在的名称。不给 `variants` 时验证全部候选。工具会核对板、走线、原理图、板级配置和 DSN 的内容校验值。输入变化时重新分析。
+
+```js
+pcb_flow_verify_moves({
+  workDir,
+  fromPlan: { run: analysisRun, variants: ["supply", "returns"] },
+  seeds: 3, jobs: 2, seedTimeoutSec: 600, timeoutSec: 4800
+})
+```
+
+也可以直接给 `candidates: { trial: [{ ref: "C5", x: 105, y: -60, rot: 90 }] }`。位置采用编辑器坐标，单位为 mil，角度为度。直接提交时可用 `refresh: false` 复用导出文件，`qualityReview: true` 开启逐轮复核。`fromPlan` 自动启用复核和离线模式。三种输入 `candidates`、`fromPlan`、`reviewRun` 每次只能用一种。
+
+`jobs` 限制并发布线数，范围 1–8，默认 8。`seedTimeoutSec` 单独限制每个布局的每轮布线，默认 300 秒。`timeoutSec` 是整次搜索与布线的进程预算，默认 1800 秒。需给基准、所有候选和所有种子留出时间。任务返回后，复核阶段另有独立时限。
+
+## 判读结果
+
+| 字段 | 读法 |
+|---|---|
+| `winner` | 按 free-router 布线评分和约束选出的候选，开启复核时还须通过质量筛选。分数越低越好，默认噪声阈值为 5 分。任一基准轮次失败时不会返回获胜者。 |
+| `qualityReview.routingWinner` | 只按布线评分和约束比较的胜者，方便排查布线分改善但电气指标退步的情况。 |
+| `qualityReview.eligible` | 各轮均完整通过，去耦、时钟或回流至少一项改善，并通过其余复核条件的候选。只有布线分改善时，这个列表可能仍为空。 |
+| `frozenPins` | 对比时沿用原布局的去耦目标引脚。完整报告保留重新分配后的 `reassigned` 值。 |
+| `clockMaxMm` 和 `clockLengthMm` | 前者是晶振焊盘到 IC 引脚的最大直线距离。后者是最终 SES 中相关网络的总铜线长度，包含负载支路。 |
+| `projectedMissingAtOriginalVias` | 把新电容位置套到旧过孔上的估算，仅用于选点。 |
+| `returnMissing`、`returnChecked`、`returnWorst` | 从各轮新布线重新计算的平均缺失数、平均检查数和单轮最大缺失数。每个换层点的网络名、位置、参考平面和最近回流元件记录在 `seeds[].paths`。 |
+| `layerUse` | 对显式指定走线层的网络，列出实际走线层、总长度、过孔数和超出允许范围的层。 |
+| `seeds[].pairCopper`、`worstPairCopper` | 每对差分网络在各轮的正负两侧平面铜长、焊盘数、总长差和最差轮次。包含分支。正负两侧焊盘数相同时，如果最差总长差超过该对的预算并较原布局恶化，会否决候选。两侧焊盘数不同的网络只报告这项观察值。总铜长差用于发现绕路，端到端时延需另测。 |
+| `failedSeeds`、`reasons` | 缺失轮次、超时、未布通、违规、焊盘不符、层限制不符或质量退步的原因。 |
+
+默认去耦距离为 120 mil，大容量电容使用四倍限值，晶振为 250 mil。不同参考层属于同一网络时检查附近的回流过孔，属于不同网络时检查跨接两参考网络的电容。缺少参考平面时应先看 `planes`、`notes` 和 `noRefCriticalMm`。没有检查点时，单独的 0 条提示没有判定价值。
+
+验证时用位号更新 DSN 实例的坐标和角度，保留共享封装定义、底面镜像和原点偏移。移动后的焊盘需与 `board.json` 匹配，容差为 0.25 mil。每轮读取布线器完成状态、违规数、连通性和最终 SES。内核超时后写出的结果不能获胜。启用质量复核时，还会核对布线进程实际收到的板、原理图、板级配置和 DSN，并检查移动清单与实际坐标、角度以及每轮送入布线器的 DSN 焊盘是否一致。直接开启 `qualityReview` 需要完整原理图和板级配置，可以省略旧走线。
+
+## 重读已有结果
+
+```js
+pcb_flow_verify_moves({ workDir, reviewRun: routingRun })
+```
+
+`routingRun` 是 `work/optimize/` 下的目录名。此调用重算 `quality-review.json` 和 `reviewed-summary.md`，保留原始 `optimize.json`、布线日志和 SES。新任务会对布线日志、DSN 和 SES 记录校验值。移动过器件的历史记录需要有 `placement-check.json`。缺少它时应重新运行验证。复核后优先看 `winner` 和 `verified_moves.json`。原始 `best_moves.json` 只体现布线评分阶段的结论。
+
+若重新复核失败或没有胜者，对应的旧 `verified_moves*.json` 会被置为 `null`，以防误用。原始布线记录仍可用于排查。
+
+通过离线复核后，还需在设计副本上检查实际铺铜、板框、连通性、编辑器 DRC、器件装配间距和关键网络的电气表现。回流判断使用几何启发式，不能替代实物测试。

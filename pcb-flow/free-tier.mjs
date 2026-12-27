@@ -24,25 +24,36 @@ export function viaMinimaMm(native) {
   return { holeMm: read("viaInnerdiameterMin"), outerMm: read("viaOuterdiameterMin") };
 }
 
-// Raise via minimum / default sizes to the free line. Only ever tightens; returns the number of changed values.
-export function raiseViaRules(native, holeMm, outerMm) {
+// Validate every row before tightening any minimum or default. This function
+// also runs inside the editor, so all parameters are in mm and self-contained.
+export function raiseViaRules(native, holeMm, outerMm, allowanceMm = 0) {
   const config = native?.config || native;
   const rows = Object.values(config?.Physics?.["Via Size"] || {}).filter((x) => x?.form);
   if (!rows.length) throw new Error("Via size rule not found in the DRC configuration");
-  let changed = 0;
+  const edits = [];
   for (const x of rows) {
     const f = x.unit === "mm" ? 1 : x.unit === "mil" ? 0.0254 : NaN;
     if (!Number.isFinite(f)) throw new Error("Unsupported via size rule unit: " + x.unit);
-    for (const [side, mm] of [["Inner", holeMm], ["Outer", outerMm]]) {
-      if (x.form["via" + side + "diameterMax"] * f < mm) throw new Error("Via size rule maximum is below the free line");
-      for (const kind of ["Min", "Default"]) {
+    for (const kind of ["Min", "Default"]) {
+      const pair = {};
+      for (const [side, mm] of [["Inner", holeMm], ["Outer", outerMm]]) {
+        const max = x.form["via" + side + "diameterMax"];
+        if (!Number.isFinite(max) || max * f + 1e-9 < mm)
+          throw new Error("Via size rule maximum is below the free line or the requested minimum, or is unreadable");
         const key = "via" + side + "diameter" + kind;
         if (!Number.isFinite(x.form[key])) throw new Error("Unreadable via size rule: " + key);
-        if (x.form[key] * f < mm - 0.001) { x.form[key] = mm / f; changed++; }
+        pair[side] = x.form[key] * f;
+        if (pair[side] < mm - 0.001) {
+          pair[side] = mm;
+          edits.push([x.form, key, mm / f]);
+        }
       }
+      if (allowanceMm && pair.Outer - pair.Inner < allowanceMm - 0.001)
+        throw new Error("Requested via rule does not preserve the prototype outer-minus-hole allowance for " + kind);
     }
   }
-  return changed;
+  for (const [form, key, value] of edits) form[key] = value;
+  return edits.length;
 }
 
 // Read what decides the price from the active PCB. Read-only. A part that cannot be read is reported, never guessed.

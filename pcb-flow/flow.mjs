@@ -17,6 +17,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureRouter, routerName, routerStatus, routerUserData, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
 import { runPython } from "./run-python.mjs";
+import { checkQualityInputs, checkRoutedInputs, qualityInputs, readQualityPlan } from "./quality-inputs.mjs";
 import { routingBudget, localJarRuntime, mapRoutingJobs, canImportRoute, routeImportGate, routerExecutionStatus, routeExecutionFields } from "./router-runtime.mjs";
 import { dsnTranslationFromOutline, isNonCentred, requireDsnTranslation } from "./board-coordinates.mjs";
 import { importRoutedSession } from "./import-routing.mjs";
@@ -184,12 +185,14 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
   const w = (dir, f) => { mkdirSync(join(dir, "work"), { recursive: true }); return join(dir, "work", f); };
   // Fresh board.json + raw DSN export (+ best-effort schematic parts) for a headless routing job; refresh=false
   // reuses work/board.json and work/optimize_raw.dsn (or route_raw.dsn).
-  const snapshotForRouting = async (dir, refresh) => {
+  const snapshotForRouting = async (dir, refresh, qualityReview) => {
     const raw = w(dir, "optimize_raw.dsn");
     if (refresh) {
       await flow.readBoard(dir);
       writeFileSync(raw, (await run("export_dsn.js")).text);
-      await flow.readSchematic(dir).catch(() => null);
+      const snapshot = await flow.readSchematic(dir).catch(e => ({ error: e.message }));
+      if (qualityReview && !snapshot?.complete)
+        throw new Error("Cannot review an incomplete schematic snapshot. " + (snapshot?.error || ""));
       return raw;
     }
     const found = [raw, w(dir, "route_raw.dsn")].find(existsSync);
@@ -742,7 +745,9 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
     // move suggestions and proposed placement rules for the placement agent. Analysis runs offline in Python;
     // with refresh=true the live board / tracks / DSN are snapshotted from the editor first.
     async analyze(dir, { refresh = true, preroute = false, moves, top = 12, out, compareTo, whatif = true, render = true,
-      timeoutSec = 300 } = {}) {
+      timeoutSec = 300, qualityPlan } = {}) {
+      if (qualityPlan && (preroute || moves?.length))
+        throw new Error("qualityPlan requires the routed baseline. Omit moves and preroute.");
       const files = { board: w(dir, "board.json"), tracks: w(dir, "tracks.json"), dsn: w(dir, "analyze.dsn"), sch: w(dir, "sch.json") };
       let schSnapshot = null;
       if (refresh) {
@@ -753,7 +758,11 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         schSnapshot = await flow.readSchematic(dir).catch((e) => ({ ok: false, error: e.message }));
       }
       if (!existsSync(files.board)) throw new Error(`${files.board} missing: run with refresh=true or pcb_flow_read_board first`);
-      if (!existsSync(files.dsn)) files.dsn = [w(dir, "route.dsn"), w(dir, "route_raw.dsn")].find(existsSync) || files.dsn;
+      if (!existsSync(files.dsn)) files.dsn = (qualityPlan ?
+        [w(dir, "route_raw.dsn"), w(dir, "optimize_raw.dsn")] :
+        [w(dir, "route.dsn"), w(dir, "route_raw.dsn")]).find(existsSync) || files.dsn;
+      if (qualityPlan && schSnapshot && !schSnapshot.complete) throw new Error("Cannot plan from an incomplete schematic snapshot.");
+      const inputs = qualityPlan && qualityInputs(dir, files.dsn);
       const runsDir = w(dir, "analysis");
       mkdirSync(runsDir, { recursive: true });
       const latestFile = join(runsDir, "latest.txt");
@@ -781,6 +790,19 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         ...(schSnapshot ? { schematicComplete: schSnapshot.complete === true,
           ...(!schSnapshot.complete ? { warnings: ["Schematic refresh is incomplete: " + (schSnapshot.error || "unknown error") +
             (schSnapshot.preserved ? " The previous schematic file was preserved." : "")] } : {}) } : {}) };
+      if (qualityPlan) {
+        const start = join(outDir, "start-moves.json");
+        if (qualityPlan.startMoves) writeFileSync(start, JSON.stringify(qualityPlan.startMoves, null, 2));
+        const plan = await runQuality("plan", dir, ["--max-moves", String(qualityPlan.maxMoves ?? 24),
+          ...(qualityPlan.balanceSpacing ? ["--balance-spacing"] : []),
+          "--dsn", files.dsn, ...(qualityPlan.startMoves ? ["--start", start] : []),
+          "--lock", ...(qualityPlan.lock || [])]);
+        const file = join(outDir, "quality-plan.json");
+        checkQualityInputs(dir, inputs);
+        writeFileSync(file, JSON.stringify({ inputs, ...plan }, null, 2));
+        const { stage, baseline, returnPaths, candidates, baselineCopper: { paths, ...copper } } = plan;
+        res.qualityPlan = { run: stamp, file, stage, baseline, bodySpacing: plan.bodySpacing, returnPaths, copper, candidates };
+      }
       const base = compareTo === "previous" ? previous : compareTo;
       if (base && existsSync(join(base, "report.json"))) {
         res.diffAgainst = base;
@@ -795,27 +817,65 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
     // decap / crystal / protection / diff-pair guards, keys / LEDs / connectors locked), screening with the global
     // router, then the best candidates and the base routed with Freerouting over several seeds. Nothing is written
     // to the editor: the winning move list comes back for pcb_flow_apply_moves. Takes minutes, runs async.
-    async optimize(dir, { refresh = true, iters, chains, maxMoves, finalists, seeds, lock, moveUi, timeoutSec = 1800 } = {}) {
-      const raw = await snapshotForRouting(dir, refresh);
-      const outDir = join(w(dir, "optimize"), stampNow());
+    async optimize(dir, { refresh = true, iters, chains, maxMoves, finalists, seeds, jobs, lock, moveUi, timeoutSec = 1800, seedTimeoutSec, qualityReview = false } = {}) {
+      const raw = await snapshotForRouting(dir, refresh, qualityReview);
+      const inputs = qualityReview && qualityInputs(dir, raw, { tracks: false });
+      const outDir = createRun(w(dir, "optimize"));
       const args = ["optimize", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir,
         "--history", w(dir, "history.json")];
-      const opt = { "--iters": iters, "--chains": chains, "--max-moves": maxMoves, "--finalists": finalists, "--seeds": seeds };
+      const opt = { "--iters": iters, "--chains": chains, "--max-moves": maxMoves, "--finalists": finalists, "--seeds": seeds, "--jobs": jobs };
       for (const [k, v] of Object.entries(opt)) if (v != null) args.push(k, String(v));
       if (lock?.length) args.push("--lock", ...lock);
       if (moveUi) args.push("--move-ui");
-      await freeRouterAsync(args, timeoutSec);
-      return optimizeResult(outDir);
+      await freeRouterAsync(args, timeoutSec, seedTimeoutSec);
+      if (inputs) checkRoutedInputs(outDir, inputs);
+      return optimizeResult(outDir, qualityReview);
     },
 
     // Route the current layout and each candidate move set with Freerouting (several seeds) and compare; a set
     // wins only beyond the seed noise (tie margin). Use it before applying moves that were not verified this way.
-    async verifyMoves(dir, { candidates, refresh = true, seeds, timeoutSec = 1800 } = {}) {
+    async verifyMoves(dir, { candidates, fromPlan, refresh, seeds, jobs, timeoutSec = 1800, seedTimeoutSec, qualityReview = false, reviewRun } = {}) {
+      if (reviewRun != null) {
+        if (candidates || fromPlan || refresh || seeds != null || jobs != null || seedTimeoutSec != null || !/^\d{8}-\d{6}(?:-verify)?$/.test(reviewRun))
+          throw new Error("reviewRun requires one existing run ID only, without candidates, refresh=true or seeds");
+        const runDir = join(dir, "work", "optimize", reviewRun);
+        try {
+          return await optimizeResult(runDir, true);
+        } catch (error) {
+          // Never leave a previously recommended move list next to a failed
+          // recheck. Keep all worker inputs, scores and routing evidence.
+          for (const name of ["verified_moves.json", "verified_moves_small.json"]) {
+            const file = join(runDir, name);
+            if (existsSync(file)) writeFileSync(file, "null\n");
+          }
+          const file = join(runDir, "quality-review.json");
+          if (existsSync(file)) writeFileSync(file, JSON.stringify({ error: error.message, eligible: [], decision: { winner: null } }, null, 2));
+          const summary = join(runDir, "reviewed-summary.md");
+          if (existsSync(summary)) writeFileSync(summary, "# 复核失败\n\n本次没有可用的移动清单，详见 quality-review.json。\n");
+          throw error;
+        }
+      }
+      let plannedDsn;
+      if (fromPlan) {
+        if (candidates || refresh) throw new Error("fromPlan uses its offline snapshot. Omit candidates and refresh=true");
+        ({ candidates, dsn: plannedDsn } = readQualityPlan(dir, fromPlan));
+        qualityReview = true;
+      }
       const names = Object.keys(candidates || {});
       if (!names.length) throw new Error("candidates: give at least one {name: [moves]}");
-      const raw = await snapshotForRouting(dir, refresh);
-      const outDir = join(w(dir, "optimize"), stampNow() + "-verify");
-      mkdirSync(outDir, { recursive: true });
+      const normalized = names.map(n => n.replace(/[^\w.-]+/g, "_").toLowerCase());
+      if (normalized.some(n => ["base", "optimize", "quality-review", "best_moves", "best_moves_small",
+          "verified_moves", "verified_moves_small"].includes(n) || !n || n.endsWith(".") ||
+          /^(?:con|aux|nul|prn|com[0-9]|lpt[0-9])(?:\.|$)/.test(n))
+          || new Set(normalized).size !== names.length)
+        throw new Error("candidates: names must be unique and cannot use reserved run file names");
+      for (const moves of Object.values(candidates)) {
+        if (!moves.length || new Set(moves.map(m => m.ref)).size !== moves.length)
+          throw new Error("candidates: give at least one move and only one pose per component");
+      }
+      const raw = plannedDsn ?? await snapshotForRouting(dir, refresh ?? true, qualityReview);
+      const inputs = qualityReview && qualityInputs(dir, raw, { tracks: false });
+      const outDir = createRun(w(dir, "optimize"), "-verify");
       const files = names.map((n) => {
         const f = join(outDir, `${n.replace(/[^\w.-]+/g, "_")}.json`);
         writeFileSync(f, JSON.stringify(candidates[n], null, 1));
@@ -824,8 +884,10 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
       const args = ["verify", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir,
         "--history", w(dir, "history.json"), "--moves", ...files];
       if (seeds != null) args.push("--seeds", String(seeds));
-      await freeRouterAsync(args, timeoutSec);
-      return optimizeResult(outDir);
+      if (jobs != null) args.push("--jobs", String(jobs));
+      await freeRouterAsync(args, timeoutSec, seedTimeoutSec);
+      if (inputs) checkRoutedInputs(outDir, inputs);
+      return optimizeResult(outDir, qualityReview);
     },
 
     // Persist rules the analyser proposed (rules_proposed ids R1.. or whole types) into floorplan.json "constraints"
@@ -862,12 +924,42 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
 
 const stampNow = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
 
-function optimizeResult(outDir) {
+function createRun(parent, suffix = "") {
+  mkdirSync(parent, { recursive: true });
+  const dir = join(parent, stampNow() + suffix);
+  mkdirSync(dir); // Exclusive, never mix inputs or logs from concurrent requests.
+  return dir;
+}
+
+async function runQuality(mode, dir, args = []) {
+  return JSON.parse(await runPython(PY, join(FLOW_DIR, "layout_quality.py"), [mode, dir, ...args],
+    { name: "layout_quality.py", flags: ["-I", "-B", "-X", "utf8"], timeoutMs: 180000 }));
+}
+
+async function optimizeResult(outDir, qualityReview) {
   const doc = JSON.parse(readFileSync(join(outDir, "optimize.json"), "utf-8"));
-  const moves = (name) => (existsSync(join(outDir, name)) ? JSON.parse(readFileSync(join(outDir, name), "utf-8")) : null);
-  return { out: outDir, summary: readFileSync(join(outDir, "summary.md"), "utf-8"), winner: doc.decision?.winner ?? null,
+  const moves = (id) => (id && doc.candidates.find(c => c.id === id)?.moves) || null;
+  let summary = readFileSync(join(outDir, "summary.md"), "utf-8");
+  let review;
+  if (qualityReview) {
+    const full = await runQuality("review", outDir);
+    doc.decision = full.decision;
+    summary = full.summary;
+    const file = join(outDir, "quality-review.json");
+    writeFileSync(file, JSON.stringify(full, null, 2));
+    writeFileSync(join(outDir, "reviewed-summary.md"), summary);
+    for (const [name, id] of [["verified_moves", doc.decision.winner], ["verified_moves_small", doc.decision.winner_small]]) {
+      if (id || existsSync(join(outDir, name + ".json")))
+        writeFileSync(join(outDir, name + ".json"), JSON.stringify(moves(id), null, 2));
+    }
+    const rows = full.rows.map(({ id, frozenPins, bodySpacing, mean, seeds, reasons }) => ({ id, frozenPins, bodySpacing, mean, reasons,
+      failedSeeds: seeds.filter(s => !s.ok).map(s => ({ seed: s.seed, reasons: s.reasons })) }));
+    review = { file, stage: full.stage, expectedSeeds: full.expectedSeeds, eligible: full.eligible,
+      routingWinner: full.decision.routingWinner, rows };
+  }
+  return { out: outDir, summary, winner: doc.decision?.winner ?? null,
     winnerSmall: doc.decision?.winner_small ?? null, decision: doc.decision,
-    bestMoves: moves("best_moves.json"), bestMovesSmall: moves("best_moves_small.json") };
+    bestMoves: moves(doc.decision?.winner), bestMovesSmall: moves(doc.decision?.winner_small), qualityReview: review };
 }
 
 // Kill a process and its children (free-router spawns Freerouting); taskkill /T on Windows, the group elsewhere.
@@ -880,12 +972,10 @@ function killTree(child) {
 
 // free-router runs that take minutes (optimize / verify): async, so the server stays responsive, and on timeout
 // the whole process tree is killed.
-function freeRouterAsync(args, timeoutSec) {
-  const home = process.env.FREE_ROUTER_HOME || "";
-  const boot = "import sys; h = sys.argv[1]; h and sys.path.insert(0, h); " +
-    "from free_router.cli import main; sys.exit(main(sys.argv[2:]))";
+function freeRouterAsync(args, timeoutSec, seedTimeoutSec) {
   return new Promise((resolve, reject) => {
-    const child = spawn(PY, ["-I", "-c", boot, home, ...args], { env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    const child = spawn(PY, ["-I", "-B", "-X", "utf8", join(FLOW_DIR, "placement_runner.py"), ...args], {
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", EASYEDA_MCP_SEED_TIMEOUT_SEC: String(seedTimeoutSec ?? 300) },
       stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
     let out = "", err = "", killed = false;
     const timer = setTimeout(() => { killed = true; killTree(child); }, timeoutSec * 1000);

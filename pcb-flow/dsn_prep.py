@@ -219,6 +219,7 @@ def declare_pairs(t, spec, class_names):
 class _LayerScope:
     def __init__(self, start):
         self.start, self.end, self.atoms, self.children = start, None, [], []
+        self.atom_spans = []
 
     @property
     def head(self):
@@ -254,6 +255,8 @@ def _layer_scope_tree(text):
                     raise ValueError("Unclosed DSN quoted atom")
                 token = re.sub(r'\\(["\\])', r'\1', token[1:-1])
             stack[-1].atoms.append(token)
+            if stack[-1].head == "place":
+                stack[-1].atom_spans.append(match.span())
     if stack or len(roots) != 1 or roots[0].head != "pcb":
         raise ValueError("Explicit net layers require one complete pcb scope")
     return roots[0]

@@ -1586,6 +1586,9 @@ server.registerTool("pcb_setup_board", {
     })).optional(),
     rulePreset: z.string().optional().describe("On 4+ layers, 'JLCPCB Capability(Multiple Layers Board)' opts custom rules into the conservative routing merge. Other presets are cloned only with diffPairLenToleranceMm."),
     previewLayerRules: z.boolean().optional().describe("Read-only preview of layer rules for the requested or current layer count. Does not change or save the PCB."),
+    viaMinimumMm: z.object({
+      holeMm: z.number().finite().positive(), outerMm: z.number().finite().positive(),
+    }).optional().describe("Optional stricter via minimum/default for costTarget='jlc_free', in mm. Preserve the prototype floor and ring allowance. For 12/24 mil use 0.3048/0.6096. Preview first. Does not resize existing vias."),
     ruleName: z.string().optional().describe("Custom DRC rule configuration name when updating DRC parameters (default 'Custom-MCP-DRC')."),
     diffPairLenToleranceMm: z.number().optional().describe("Update active DRC differential pair length tolerance max (mm), e.g. 60 for CAN-FD / USB-FS."),
     costTarget: z.enum(["jlc_free"]).optional().describe("Design for JLCPCB free prototyping: refuse a size or layer count outside the free range, and raise the DRC via " +
@@ -1595,6 +1598,14 @@ server.registerTool("pcb_setup_board", {
   },
 }, async ({ paidProcessApproval: approval, ...cfg }) => {
   const limits = FREE_TIER.limits;
+  if (cfg.viaMinimumMm) {
+    const { holeMm, outerMm } = cfg.viaMinimumMm;
+    if (!cfg.costTarget || (cfg.rulePreset && cfg.rulePreset !== MULTI_PRESET))
+      throw new Error("viaMinimumMm requires costTarget='jlc_free' and cannot be combined with a replacement rule preset");
+    if (holeMm < limits.holeMm.min || outerMm < limits.viaOuterMm.min ||
+        outerMm - holeMm + 1e-9 < limits.viaOuterMm.min - limits.holeMm.min)
+      throw new Error("viaMinimumMm must preserve the prototype minima and outer-minus-hole allowance");
+  }
   if (cfg.costTarget) {
     const over = [["widthMm", cfg.widthMm], ["heightMm", cfg.heightMm]].filter(([, v]) => v !== undefined && (v < limits.sideMm.min || v > limits.sideMm.max))
       .map(([k, v]) => `${k} ${v} (free: ${limits.sideMm.min}-${limits.sideMm.max})`);
@@ -1639,9 +1650,12 @@ server.registerTool("pcb_setup_board", {
         return live?.config ?? live;
       };
       const coverage = ${layerCoverage}, verifyRules = ${verifyLayerRules};
-      const hole = ${limits.holeMm.min}, outer = ${limits.viaOuterMm.min}, minima = ${viaMinimaMm};
+      const hole = cfg.viaMinimumMm?.holeMm ?? ${limits.holeMm.min};
+      const outer = cfg.viaMinimumMm?.outerMm ?? ${limits.viaOuterMm.min}, minima = ${viaMinimaMm};
       const prepareVias = root => ({
-        target: cfg.costTarget, viaRuleBeforeMm: minima(root), changedValues: (${raiseViaRules})(root, hole, outer)
+        target: cfg.costTarget, requestedMm: {holeMm: hole, outerMm: outer},
+        viaRuleBeforeMm: minima(root), changedValues: (${raiseViaRules})(root, hole, outer,
+          cfg.viaMinimumMm ? ${limits.viaOuterMm.min - limits.holeMm.min} : 0)
       });
       const plan = auto ? await (${layerRules})(r.pcb_Drc, layers, multi, cfg.rulePreset === multi) : null;
       if (plan) {
@@ -2056,12 +2070,18 @@ server.registerTool("pcb_flow_analyze", {
     compareTo: z.string().optional().describe("'previous' or a run directory: append a diff (resolved/new/worse issues, metric deltas)"),
     top: z.number().optional().describe("issues in the summary (default 12)"),
     whatif: z.boolean().optional().describe("evaluate move suggestions (default true; false is faster)"),
+    qualityPlan: z.object({
+      maxMoves: z.number().int().min(1).max(100).optional(),
+      balanceSpacing: z.boolean().optional().describe("Also try small translations within the move set to reduce shortfalls against the floorplan clearance goal without adding parts."),
+      startMoves: z.array(flowMove).max(100).optional().describe("Refine an offline candidate such as bestMoves. Included in maxMoves. The current PCB remains the baseline."),
+      lock: z.array(z.string().min(1)).optional(),
+    }).optional().describe("Read-only supply, crystal/load and return-path candidates. Requires a routed snapshot, floorplan and schematic. Pin assignments are held fixed for comparison. Reroute and verify before applying."),
   },
 }, async ({ workDir, ...o }) => {
   try {
     const r = await flow.analyze(workDir, o);
     const brief = { out: r.out, files: r.files, issues: r.issues, rules: r.rules, diffAgainst: r.diffAgainst,
-      bundle: r.bundle, schematic: r.schematic, schSnapshot: r.schSnapshot };
+      bundle: r.bundle, schematic: r.schematic, schSnapshot: r.schSnapshot, qualityPlan: r.qualityPlan };
     return text(r.summary + (r.diff ? "\n\n" + r.diff : "") + "\n\n```json\n" + JSON.stringify(brief, null, 1) + "\n```\n");
   } catch (e) { return text({ error: e.message }); }
 });
@@ -2072,6 +2092,9 @@ flowTool("pcb_flow_apply_moves", "Apply component moves in the editor",
   "(routing is invalid after a placement change) and refreshes work/board.json. Re-route afterwards.",
   { workDir, moves: z.array(flowMove) }, ({ workDir, moves }) => flow.applyMoves(workDir, moves));
 
+const qualityReview = z.boolean().optional().describe("Review each routed SES and prepared DSN. Require improvements to pass both routing and layout checks. qualityReview.routingWinner retains the routing-only result.");
+const routingJobs = z.number().int().min(1).max(8).optional().describe("Maximum concurrent Freerouting jobs (default 8). Reduce this on a shared or memory-limited machine.");
+const seedTimeoutSec = z.number().int().min(15).max(7200).optional().describe("Freerouting budget per layout and seed in seconds (default 300). timeoutSec still caps the entire routing job.");
 server.registerTool("pcb_flow_optimize", {
   title: "Optimise placement for routing (free-router, verified with Freerouting)",
   description: "Search better placements headless and verify them with the real router. Snapshots the live board (refresh=true), " +
@@ -2090,7 +2113,10 @@ server.registerTool("pcb_flow_optimize", {
     iters: z.number().optional().describe("annealing steps per chain (default 4000)"),
     chains: z.number().optional().describe("search chains (default 8)"),
     finalists: z.number().optional().describe("candidates of each kind (free / limited) routed with Freerouting (default 2)"),
-    seeds: z.number().optional().describe("routing-order seeds per routed layout (default 4)"),
+    seeds: z.number().int().positive().optional().describe("routing-order seeds per routed layout (default 4)"),
+    jobs: routingJobs,
+    seedTimeoutSec,
+    qualityReview,
     lock: z.array(z.string()).optional().describe("designators the search must not move"),
     moveUi: z.boolean().optional().describe("allow moving keys, LEDs, holes, test points (default false)"),
     timeoutSec: z.number().optional().describe("hard limit for the whole run (default 1800)"),
@@ -2099,7 +2125,7 @@ server.registerTool("pcb_flow_optimize", {
   try {
     const r = await flow.optimize(workDir, o);
     return text(r.summary + "\n\n```json\n" + JSON.stringify({ out: r.out, winner: r.winner, bestMoves: r.bestMoves, winnerSmall: r.winnerSmall,
-      bestMovesSmall: r.bestMovesSmall }, null, 1) + "\n```\n");
+      bestMovesSmall: r.bestMovesSmall, qualityReview: r.qualityReview }, null, 1) + "\n```\n");
   } catch (e) { return text({ error: e.message }); }
 });
 
@@ -2111,15 +2137,22 @@ server.registerTool("pcb_flow_verify_moves", {
     "the RC4 boards it routed worse). Nothing is written to the editor. Takes minutes.",
   inputSchema: {
     workDir,
-    candidates: z.record(z.array(flowMove)).describe("{name: [{ref, x, y, rot}]}: one or more move sets"),
+    candidates: z.record(z.array(flowMove)).optional().describe("{name: [{ref, x, y, rot}]}: give these moves, fromPlan, or reviewRun"),
+    fromPlan: z.object({
+      run: z.string(), variants: z.array(z.string().min(1)).min(1).optional(),
+    }).optional().describe("Use pcb_flow_analyze qualityPlan.run and optional candidate names. Checks the snapshot, reroutes offline and includes qualityReview. Omit refresh and candidates."),
+    qualityReview,
+    reviewRun: z.string().optional().describe("Offline review of an existing optimize run ID like 20261227-121030-verify. Omit candidates and seeds. Does not access the editor or reroute."),
     refresh: z.boolean().optional().describe("re-read board, raw DSN and schematic from the editor first (default true)"),
-    seeds: z.number().optional().describe("routing-order seeds per layout (default 4)"),
+    seeds: z.number().int().positive().optional().describe("routing-order seeds per layout (default 4)"),
+    jobs: routingJobs,
+    seedTimeoutSec,
     timeoutSec: z.number().optional().describe("hard limit for the whole run (default 1800)"),
   },
 }, async ({ workDir, ...o }) => {
   try {
     const r = await flow.verifyMoves(workDir, o);
-    return text(r.summary + "\n\n```json\n" + JSON.stringify({ out: r.out, winner: r.winner, decision: r.decision }, null, 1) + "\n```\n");
+    return text(r.summary + "\n\n```json\n" + JSON.stringify({ out: r.out, winner: r.winner, decision: r.decision, qualityReview: r.qualityReview }, null, 1) + "\n```\n");
   } catch (e) { return text({ error: e.message }); }
 });
 

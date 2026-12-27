@@ -79,6 +79,8 @@
     - 可用的设置见 Freerouting 的 [settings.md](https://github.com/freerouting/freerouting/blob/v2.6.0/docs/settings.md)。
 - **可选（使用 `pcb_flow_analyze` 布局反馈、`pcb_flow_optimize` / `pcb_flow_verify_moves` 布局优化与验证，以及 `seeds` 多次试布打分时需要）**：[free-router](https://github.com/puppywang/free-router) 分析器（Python 包，依赖 `numpy`、`Pillow`）。可用 `pip install -e <free-router 目录>` 安装，或设置环境变量 `FREE_ROUTER_HOME` 指向其目录。
 
+已有布线的板可以先用 `pcb_flow_analyze` 生成去耦、晶振和换层回流建议，再用 `pcb_flow_verify_moves` 直接按记录编号复核。两步都能离线运行。参数和判读方式见[布局与回流复核](docs/LAYOUT_QUALITY.md)。
+
 ### 安装步骤
 
 ```bash

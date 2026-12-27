@@ -19,4 +19,5 @@
    - `pcb_flow_optimize` 无界面地搜索更好的布局：先在快速代理指标上做模拟退火（去耦、晶振、TVS、电感、差分串联元件不许离得更远，连接器、按键、LED 不动），再用全局布线粗筛，最后把原布局和前几名用 Freerouting 多种子实际布线比较，超过噪声阈值才算更好。返回总体最好和改动最少（默认不超过 8 个器件）两份移动清单，不写编辑器。
    - `pcb_flow_accept_rules` 把分析器提出的规则（按编号或类型）写进 `floorplan.json` 的 `constraints`。之后分析器会把违反它们的情况报成 `constraint` 问题、丢掉会违反它们的移动建议，优化器也不会让它们变差。`placer.py` 不读这些约束。
    - 优化和验证把移动数不多的候选的结论记到 `work/history.json`，下一轮 `pcb_flow_analyze` 不再推荐试过没用的移动。
-   - `pcb_flow_verify_moves` 只做最后一步：把给定的移动集合和原布局一起用 Freerouting 多种子布线比较。分析器的建议在 RC4 板上实测会让布线变差，应用前宜先这样验证。
+   - `pcb_flow_verify_moves` 把给定的移动集合和原布局一起交给 Freerouting，按相同的种子逐轮比较。也可以用 `fromPlan` 复核 `pcb_flow_analyze` 生成的候选，或用 `reviewRun` 重读已完成的布线。
+   - `placement_runner.py` 在独立进程内适配 free-router 的布局导出和评分。共用封装时按位号改写 DSN 实例，检查移动后的焊盘。任何一轮未通过，相关布局就不能获胜。`layout_quality.py` 读取最终 SES，另行比较去耦、晶振、间距和换层回流。详见[布局与回流复核](LAYOUT_QUALITY.md)。

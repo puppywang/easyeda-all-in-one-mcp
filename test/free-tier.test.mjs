@@ -229,6 +229,43 @@ function factoryBoard(options = {}) {
   return state;
 }
 
+test("stricter via targets preserve the factory floor, preview the delta and persist exactly once", async () => {
+  const state = factoryBoard({ layers: 4 });
+  const viaMinimumMm = { holeMm: 0.3048, outerMm: 0.6096 };
+  const args = { costTarget: "jlc_free", viaMinimumMm };
+  const before = clone(state.rules);
+  await withServer(state, async call => {
+    assert.match(await call("pcb_setup_board", { viaMinimumMm }, true), /requires costTarget/);
+    for (const [holeMm, outerMm] of [[0.2, 0.6], [0.35, 0.5], [0.3, 0.49]]) {
+      assert.match(await call("pcb_setup_board", { ...args, viaMinimumMm: { holeMm, outerMm } }, true), /prototype minima/);
+    }
+    const preview = await call("pcb_setup_board", { ...args, previewLayerRules: true });
+    assert.deepEqual(preview.costTarget.requestedMm, viaMinimumMm);
+    assert.equal(preview.costTarget.changedValues, 4);
+    assert.deepEqual(state.rules, before);
+    assert.equal(state.calls.save, 0);
+    const done = await call("pcb_setup_board", args);
+    assert.deepEqual(done.costTarget.viaRuleMm, viaMinimumMm);
+    assert.equal(done.costTarget.changedValues, 4);
+    assert.equal(done.saved, true);
+    assert.equal((await call("pcb_setup_board", { ...args, previewLayerRules: true })).costTarget.changedValues, 0);
+    assert.equal(state.calls.overwrite, 1);
+    assert.equal(state.calls.save, 1);
+  });
+});
+
+test("invalid second via row leaves the entire rules object unchanged", () => {
+  const config = rules(11, 19, "mil");
+  const vias = config.Physics["Via Size"];
+  vias.other = rules(0.48, 0.55).Physics["Via Size"].viaSize;
+  const initial = clone(config);
+  assert.throws(() => raiseViaRules(config, 0.3048, 0.6096, 0.2), /allowance/);
+  assert.deepEqual(config, initial);
+  vias.other.form.viaInnerdiameterMax = 0.28;
+  assert.throws(() => raiseViaRules(config, 0.3048, 0.6096), /maximum/);
+  assert.deepEqual(vias.viaSize, initial.Physics["Via Size"].viaSize);
+});
+
 test("preview of factory rules changes nothing, even with save, layers and via upgrades requested", async () => {
   const state = factoryBoard({ hole: 0.2, outer: 0.3 }), original = clone(state.rules);
   await withServer(state, async call => {

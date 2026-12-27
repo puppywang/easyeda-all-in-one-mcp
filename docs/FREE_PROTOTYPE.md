@@ -9,6 +9,18 @@ DRC 和工厂参数回答“能不能做”，不回答“要不要加钱”。�
 3. **检查**：`pcb_free_check` 只读当前 PCB，不上传设计。`pcb_flow_drc_gate` 也会附上同样的结果 `freeTier`，但不影响 `pass`。
 4. **下单**：`pcb_order_jlc` 的结果最前面是 `freeCheck`。生成下单链接时编辑器会把设计上传到嘉立创，所以应先跑第 3 步。
 
+## 收紧到指定的过孔尺寸
+
+如果板上使用 12/24 mil 过孔，可以把这组尺寸作为更严格的下限。先用预览确认 `costTarget.viaRuleBeforeMm`、`requestedMm` 和 `changedValues`。后者按要修改的规则字段计数。
+
+```js
+const settings = { costTarget: "jlc_free", viaMinimumMm: { holeMm: 0.3048, outerMm: 0.6096 } }
+pcb_setup_board({ ...settings, previewLayerRules: true })
+pcb_setup_board({ ...settings, save: true })
+```
+
+工具只提高低于目标的最小值和默认值，保留更大的值。孔径、外径和二者之差都须满足当前原型板策略，并受现有规则上限约束。读回值见 `costTarget.viaRuleMm`。再次预览相同设置时，`changedValues` 应为 0。这个参数需要 `costTarget: "jlc_free"`，不能与整套替换规则的预设一起使用。已有过孔的几何尺寸保持原样，应在改动后复查 DRC。收费情况以实际报价为准。
+
 ## 四层板如何沿用已有规则
 
 在当前 PCB 上先预览，确认后再设置层数。下面两次调用都保留原板框。

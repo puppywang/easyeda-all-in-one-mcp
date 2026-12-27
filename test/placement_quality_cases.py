@@ -1,0 +1,308 @@
+"""Geometry and review tests. All examples are synthetic and offline."""
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pcb-flow"))
+if os.environ.get("FREE_ROUTER_HOME"):
+    sys.path.insert(0, os.environ["FREE_ROUTER_HOME"])
+
+from free_router.dsn import read_dsn
+from free_router.model import Board, Comp, Pad, Seg, Via
+from free_router.optimize import load_fixture, write_candidate
+from layout_quality import (Planner, aligned, covers, fits, layer_use, pair_copper, pair_regressions,
+                            projected, quality_decision, review_reasons, site_axis, summarize_seeds,
+                            verify_poses, worst_pair_copper)
+from placement_runner import VerifiedGeometry, check_pads, gate_decision, guarded_decider, replace_places, route_status
+from placement_spacing import body_spacing, spread
+
+
+DSN = """(pcb "two (shared) parts"
+  (parser (string_quote "))
+  (resolution mil 1000)
+  (structure (layer TopLayer (type signal)) (layer BottomLayer (type signal))
+   (boundary (path pcb 0 0 0 600 0 600 400 0 400 0 0)))
+  (placement (place_control (flip_style mirror_first))
+    (component "same footprint"
+      (place "C1" 100 100 front 0 (property "untouched"))
+      (place C2 200 200 front 270)))
+  (library
+    (image "same footprint" (pin smd 1 -10 0) (pin smd 2 10 0))
+    (padstack smd (shape (circle TopLayer 12))))
+  (network (net VCC (pins C1-1 C2-1)) (net GND (pins C1-2 C2-2))))"""
+OFFSET = (-85, -80)
+
+
+def moved(ref="C1", x=75, y=80, delta=90):
+    # Component origin differs from the DSN anchor by (+5, 0).
+    before = SimpleNamespace(x=20, y=20)
+    after = SimpleNamespace(x=x, y=y)
+    return {ref: (delta, before, after)}
+
+
+def raw_board():
+    def part(ref, x, y, a, b, rot):
+        return dict(des=ref, x=x, y=y, fp="C0603", layer=1, rot=rot,
+                    bbox=dict(minX=x-20, minY=y-20, maxX=x+20, maxY=y+20),
+                    pins=[dict(n="1", net="VCC", x=a[0], y=a[1]), dict(n="2", net="GND", x=b[0], y=b[1])])
+    return {"comps": [part("C1", 20, 20, (5, 20), (25, 20), 0),
+                      part("C2", 115, 120, (115, 130), (115, 110), 270)]}
+
+
+class PlacementTests(unittest.TestCase):
+    def test_rewrite_instance_and_round_trip_every_pad(self):
+        with TemporaryDirectory() as temp:
+            source = Path(temp)
+            dst = source / "copy"
+            (source / "board.json").write_text(json.dumps(raw_board()), encoding="utf-8")
+            (source / "route_raw.dsn").write_text(DSN, encoding="utf-8")
+            (source / "floorplan.json").write_text('{"dsn_offset_x":85,"dsn_offset_y":80}', encoding="utf-8")
+            board = load_fixture(temp)
+            writer = VerifiedGeometry(temp)
+            write_candidate(writer, board, [dict(ref="C1", x=75, y=80, rot=90)], str(dst))
+            text = (dst / "route_raw.dsn").read_text(encoding="utf-8")
+            self.assertEqual(text, DSN.replace('100 100 front 0', '160 155 front 90'))
+            self.assertEqual((source / "route_raw.dsn").read_text(encoding="utf-8"), DSN)
+            self.assertEqual(json.loads((dst / "placement-check.json").read_text())["checkedPads"], 2)
+            raw = json.loads((dst / "board.json").read_text())
+            self.assertEqual(check_pads(raw, text, {"C1", "C2"}, OFFSET, True), 4)
+            with self.assertRaisesRegex(ValueError, "DSN pad mismatch"):
+                check_pads(raw, DSN, {"C1"}, OFFSET, True)
+            with self.assertRaisesRegex(ValueError, "DSN pad mismatch"):
+                check_pads(raw, text.replace("C1-1", "C1-9"), {"C1"}, OFFSET, True)
+            board.comps["C2"].fixed = True
+            with self.assertRaisesRegex(ValueError, "Fixed"):
+                write_candidate(writer, board, [dict(ref="C2", x=100, y=80)], str(dst))
+
+    def test_mirrored_back_placement_both_flip_styles(self):
+        for style, angle in (("mirror_first", 90), ("rotate_first", 270)):
+            text = DSN.replace("mirror_first", style).replace("front 0", "back 0")
+            placed = replace_places(text, moved(), OFFSET)
+            self.assertIn(f"160 155 back {angle}", placed)
+            pads = [p for p in read_dsn(placed)["pins"] if p["ref"] == "C1"]
+            self.assertEqual([(p["x"], p["y"]) for p in pads], [(160, 165), (160, 145)])
+
+    def test_fail_closed_for_ambiguous_missing_locked_or_invalid_placements(self):
+        for edited, match in (
+            (DSN.replace("C2 200", "C1 200"), "Ambiguous"),
+            (DSN.replace("(property", "(lock_type position) (property"), "Locked"),
+            (DSN.replace("front 0", "front"), "Incomplete"),
+            (DSN.replace("mil 1000", "mm 1000"), "mil DSN"),
+        ):
+            with self.assertRaisesRegex(ValueError, match):
+                replace_places(edited, moved(), OFFSET)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            replace_places(DSN, {**moved(), **moved("C3")}, OFFSET)
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            replace_places(DSN, moved(x=float("nan")), OFFSET)
+        self.assertIsNone(replace_places(DSN, moved("X1"), OFFSET))
+
+    def test_checks_repeated_pin_numbers_one_to_one_and_legacy_names(self):
+        raw = raw_board()
+        self.assertEqual(check_pads(raw, DSN.replace("C1", "old"), {"C1"}, OFFSET, False), 2)
+        raw["comps"][0]["pins"].append(raw["comps"][0]["pins"][0].copy())
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            check_pads(raw, DSN, {"C1"}, OFFSET, True)
+
+def component(ref, x, y, nets):
+    pads = [Pad(ref, str(i + 1), net, x + (i * 2 - 1) * 10, y) for i, net in enumerate(nets)]
+    return Comp(ref, "SMD", x, y, 0, (x-15, y-10, x+15, y+10), pads)
+
+
+def example():
+    comps = [component("U1", 0, 0, ["XIN", "XOUT"]), component("Y1", 0, -380, ["XIN", "XOUT"]),
+             component("C1", -60, -380, ["XIN", "GND"]), component("C2", 60, -380, ["XOUT", "GND"])]
+    comps[0].bbox = (-25, -10, 25, 55)
+    comps[0].pads.extend(Pad("U1", str(i + 3), n, (i-1)*20, 40)
+                         for i, n in enumerate(["GND", "VCC", "GPIO"]))
+    return Board((-500, -600, 500, 600), ["Top", "Bottom"], {c.ref: c for c in comps},
+                 source={"spec": {}, "keepouts": []}, routed=True, segs=[Seg("XIN", "Top", -10, 0, -10, -380, 5)])
+
+
+def seed(n):
+    values = dict.fromkeys(("score_route", "score", "total_mm", "totalVias", "clockLengthMm",
+                            "clockVias", "splitCritical", "noRefCriticalMm", "slotCritical",
+                            "diffLayerMm", "diffUnpairedVias"), 0)
+    return dict(seed=n, ok=True, returns={"checked": 5, "missing": n}, **values)
+
+
+class QualityTests(unittest.TestCase):
+    def test_recommendation_must_match_exact_routed_poses(self):
+        b = example()
+        m = dict(ref="Y1", x=0, y=-380, rot=360)
+        self.assertEqual(verify_poses(b, [m]), {"Y1"})
+        for changes in ({"x": 1}, {"y": -379}, {"rot": 90}, {"x": float("nan")}):
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                verify_poses(b, [{**m, **changes}])
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            verify_poses(b, [m, m])
+
+    def test_missing_candidate_record_never_wins(self):
+        data = {"candidates": [dict(id="a", moves=[{}])],
+                "decision": {"winner": "a", "rows": [dict(id="a", verdict="better", rank=1)]}}
+        result = quality_decision(data, [dict(id="base", mean={"score": 90})])
+        self.assertIsNone(result["winner"])
+        self.assertEqual(result["rows"][0]["verdict"], "error")
+
+    def test_kernel_timeout_rejects_even_a_zero_unrouted_session(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for f in ("route.dsn", "route.ses"):
+                (folder / f).write_text("data")
+            row = dict(gate=True, timed_out=False, unrouted=0)
+            log = folder / "router.log"
+            counts = "final score: 1000.0 (0 unrouted and 0 violations)\n"
+            log.write_text(counts + "Job 'A' finished with state: TIMED_OUT")
+            self.assertTrue(route_status(row, folder)["reasons"])
+            log.write_text(counts + "Job 'A' finished with state: COMPLETED")
+            proof = route_status(row, folder)
+            self.assertEqual(proof["reasons"], [])
+            (folder / "route.ses").write_text("a different session")
+            self.assertIn("routing artifacts changed after verification",
+                          route_status({**row, **proof}, folder)["reasons"])
+            self.assertTrue(route_status({**row, "timed_out": True}, folder)["reasons"])
+            log.write_text(counts.replace("0 violations", "2 violations") + "Job 'A' finished with state: COMPLETED")
+            self.assertTrue(route_status(row, folder)["reasons"])
+
+    def test_no_failed_winner_or_history_record_and_reselect_valid_alternative(self):
+        def fake(*args):
+            return {"winner": "a", "winner_small": "a", "max_moves": 1,
+                    "rows": [dict(id=n, verdict="better", rank=i) for i, n in enumerate("ab")]}
+        layouts = [dict(id="a", moves=[{}], routes=[]), dict(id="b", moves=[{}, {}], routes=[])]
+        result = gate_decision(fake(), {"a"}, layouts)
+        self.assertEqual(result["winner"], "b")
+        self.assertIsNone(result["winner_small"])
+        self.assertEqual(result["rows"][0]["verdict"], "error")
+        empty = guarded_decider(fake, Path("."), 2)(dict(id="base", routes=[]), layouts)
+        self.assertIsNone(empty["winner"])
+        self.assertTrue(all(row["verdict"] == "error" for row in empty["rows"]))
+
+    def test_recommendations_require_both_checks(self):
+        data = {"candidates": [dict(id="a", moves=[{}]), dict(id="b", moves=[{}, {}])],
+                "decision": {"winner": "a", "winner_small": "a", "max_moves": 1,
+                             "rows": [dict(id=n, verdict="better", rank=i) for i, n in enumerate("ab")]}}
+        rows = [dict(id="base", mean={"score": 90}), dict(id="a", mean={"score": 30}, reasons=["clockVias increased"]),
+                dict(id="b", mean={"score": 40}, reasons=[])]
+        decision = quality_decision(data, rows)
+        self.assertEqual(decision["routingWinner"], "a")
+        self.assertEqual(decision["winner"], "b")
+        self.assertIsNone(decision["winner_small"])
+        self.assertEqual(decision["rows"][0]["verdict"], "rejected")
+
+    def test_crystal_and_load_group_are_indivisible(self):
+        board = example()
+        p = Planner(board, [])
+        self.assertFalse(p.plan(2)["candidates"])
+        plan = p.plan(3)
+        group = plan["candidates"]["clock"]
+        self.assertEqual({m["ref"] for m in group["moves"]}, {"C1", "C2", "Y1"})
+        self.assertLess(group["frozenPins"]["clockMaxMm"], plan["baseline"]["clockMaxMm"])
+        self.assertFalse(Planner(board, ["C1"]).plan(3)["candidates"])
+        self.assertEqual(board.comps["Y1"].y, -380)
+        pins = board.comps["U1"].pads[:2]
+        self.assertFalse(aligned(*pins, *pins[::-1]))
+
+    def test_seed_layout_respects_anchors_budget_and_keepouts(self):
+        b = example()
+        start = [dict(ref="C1", x=-70, y=-380, rot=0)]
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            Planner(b, [], start * 2)
+        with self.assertRaisesRegex(ValueError, "lock"):
+            Planner(b, ["C1"], start)
+        with self.assertRaisesRegex(ValueError, "maxMoves"):
+            Planner(b, [], start).plan(0)
+        b.source["keepouts"] = [dict(layer="Top", points=[(-80,-400), (-40,-360)])]
+        self.assertFalse(fits(b, b.comps["C1"]))
+        b.source["keepouts"][0]["layer"] = "Bottom"
+        self.assertTrue(fits(b, b.comps["C1"]))
+
+    def test_narrow_slot_does_not_relax_body_clearance(self):
+        boxes = [(-100,-150,100,-49.7), (-100,32.5,100,150)]
+        ys = site_axis(0, -33, 33, 1, boxes, 5)
+        self.assertTrue(any(y - 33 >= -49.7 + 8 and y + 33 <= 32.5 - 8 for y in ys))
+
+    def test_spread_only_translates_selected_parts_and_preserves_pad_limits(self):
+        left = component("U1", 0, 0, ["VCC", "GND"])
+        right = component("C1", 38, 0, ["VCC", "GND"])
+        board = Board((-200, -200, 200, 200), ["Top", "Bottom"], {"U1": left, "C1": right},
+                      source={"spec": {"clearance": 18}})
+        cap = dict(net="VCC", cap="C1", ic_pin="U1.1", dist=38, limit=46)
+        safe = lambda b, refs: all(fits(b, b.comps[r]) for r in refs)
+        result = spread(board, ["C1"], [cap], [], safe)
+        self.assertIs(result.comps["U1"], left)
+        self.assertEqual(result.comps["C1"].rot, right.rot)
+        self.assertEqual(result.comps["C1"].x, 46)
+        self.assertEqual(board.comps["C1"].x, 38)
+        self.assertEqual(body_spacing(result)["shortfallMil"], 2)
+        self.assertIs(spread(board, ["C1"], [cap], [], lambda *_: False), board)
+
+    def test_opposite_side_through_hole_blocks_a_move(self):
+        b = example()
+        part = b.comps["C1"]
+        other = component("U2", part.x, part.y, ["VCC", "GND"])
+        other.side = "Bottom"
+        b.comps["U2"] = other
+        self.assertTrue(fits(b, part))
+        other.pads[0].layers = frozenset({"*"})
+        self.assertTrue(other.pads[0].through)
+        self.assertFalse(fits(b, part))
+
+    def test_different_planes_need_the_right_capacitor(self):
+        b = example()
+        cap = component("C3", 10, 0, ["GND", "+3V3"])
+        b.comps[cap.ref] = cap
+        path = dict(need="cap", plane_nets=["+3V3", "GND"], at=[0,0], limit_mil=150, missing=True)
+        self.assertTrue(covers(cap, path))
+        self.assertFalse(covers(cap, {**path, "plane_nets": ["GND", "+5V"]}))
+        self.assertFalse(covers(cap, {**path, "at": [181,0]}))
+        self.assertEqual(projected(b, [path, {**path, "need": "via"}]), 1)
+
+    def test_compare_actual_ses_layers(self):
+        b = example()
+        b.source["spec"]["net_rules"] = {"XIN": {"layers": ["TopLayer"]}}
+        self.assertEqual(layer_use(b)["XIN"]["outside"], [])
+        b.segs.append(Seg("XIN", "Bottom", -10, 0, -20, 0, 5))
+        b.vias.append(Via("XIN", -10, 0))
+        self.assertEqual(layer_use(b)["XIN"]["outside"], ["Bottom"])
+        self.assertEqual(layer_use(b)["XIN"]["vias"], 1)
+
+    def test_branched_copper_includes_all_segments_and_worst_seed(self):
+        b = example()
+        b.diff_pairs = [dict(p="XIN", n="XOUT", max_skew_mm=2)]
+        b.segs.append(Seg("XOUT", "Top", 10, 0, 10, -380, 5))
+        pair = pair_copper(b)[0]
+        self.assertTrue(pair["branched"])
+        self.assertEqual(pair["padsP"], 3)
+        self.assertEqual(pair["deltaMm"], 0)
+        b.segs.append(Seg("XOUT", "Top", 10, -380, 110, -380, 5))
+        detour = pair_copper(b)[0]
+        self.assertEqual(detour["deltaMm"], 2.54)
+        def row(*pairs):
+            seeds = [dict(seed=i+1, pairCopper=[p]) for i, p in enumerate(pairs)]
+            return {"worstPairCopper": worst_pair_copper(seeds)}
+        self.assertIn("seed 2", pair_regressions(row(pair, pair), row(pair, detour))[0])
+        self.assertFalse(pair_regressions(row(detour), row(pair)))
+        self.assertFalse(pair_regressions(row(pair), row({**detour, "deltaMm": 2})))
+        self.assertTrue(pair_regressions(row(pair), row()))
+        self.assertTrue(pair_regressions(row(pair), row({**detour, "padsP": 4})))
+
+    def test_incomplete_seed_sets_and_clock_vias_block_recommendations(self):
+        for bad in [[seed(1)], [seed(1),seed(1)], [seed(1),{**seed(2), "ok": False}]]:
+            self.assertIsNone(summarize_seeds(bad, 2))
+        mean = summarize_seeds([seed(1), seed(2)], 2)
+        self.assertEqual(mean["returnMissing"], 1.5)
+        ref = dict.fromkeys(("clockMaxMm","clockExcessMm","clockLoadMaxMm","decapsFar","decapMaxMm","decapExcessMm"), 1)
+        base = dict(mean=mean, frozenPins=ref, constraintMil=0, illegal={}, preExisting=0)
+        better = {**base, "mean": {**mean, "returnMissing": 1}}
+        self.assertEqual(review_reasons(base, better, 5), [])
+        better["mean"]["clockVias"] += 1
+        self.assertIn("clockVias increased", review_reasons(base, better, 5))
+        self.assertTrue(review_reasons(base, {**better, "mean": None}, 5))
+
+
+if __name__ == "__main__":
+    unittest.main()
