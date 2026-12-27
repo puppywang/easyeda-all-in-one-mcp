@@ -19,6 +19,7 @@ from layout_quality import (Planner, layer_use, missing_signal_copper, pair_copp
                             trace_geometry, verify_poses, worst_pair_copper)
 from placement_clusters import finish_clearance, load_cost, pack, repack, settle_signals, switch_target
 from placement_interfaces import align_interfaces, clear_series, path_offset, protected_pairs
+from placement_returns import adjust_returns
 from placement_sites import aligned, covers, distance, fits, pad, site_axis, sites
 from placement_runner import VerifiedGeometry, check_pads, gate_decision, guarded_decider, replace_places, route_status
 from placement_spacing import body_spacing, clock_channels, push_row, spread
@@ -148,6 +149,42 @@ def seed(n):
 
 
 class QualityTests(unittest.TestCase):
+    def test_return_feedback_holds_supply_bounds_and_existing_coverage(self):
+        b = example()
+        b.source["spec"]["clearance"] = 18
+        b.comps["C5"] = component("C5", 10, 95, ["VCC", "GND"])
+        b.comps["R8"] = component("R8", 10, 133, ["GPIO", "GND"])
+        cap = dict(cap="C5", net="VCC", ic_pin="U1.4", limit=120, dist=55)
+
+        def point(y, **fields):
+            return {**dict(cap="C5", need="cap", at=[0, y], plane_nets=["VCC", "GND"],
+                           missing=True, limit_mil=150), **fields}
+
+        def attempt(samples, locked=(), guarded=(), limit=120, repack=True, budget=2, safe=None):
+            seeds = [dict(seed=i+1, paths=paths) for i, paths in enumerate(samples)]
+            if safe is None:
+                def safe(trial, refs):
+                    return all(fits(trial, trial.comps[r]) for r in refs)
+            return adjust_returns(b, [{**cap, "limit": limit}], seeds, ["C5"], locked, guarded, safe, budget, repack)
+
+        points = [[point(255)], [point(256)]]
+        trial, result = attempt(points)
+        self.assertEqual(result, [dict(cap="C5", axis="y", deltaMil=16, neighbors=["R8"],
+                                       seeds=[1, 2], projectedCovered=2)])
+        self.assertEqual(trial.comps["C5"].y, 111)
+        self.assertEqual(trial.comps["R8"].y, 149)
+        self.assertEqual(b.comps["R8"].y, 133)
+        self.assertEqual(trial.comps["C5"].rot, b.comps["C5"].rot)
+        self.assertEqual(body_spacing(trial), body_spacing(b))
+        for opts in [dict(locked=["C5"]), dict(locked=["R8"]), dict(guarded=["R8"]), dict(repack=False),
+                     dict(budget=1), dict(limit=60), dict(safe=lambda *_: False)]:
+            self.assertIs(attempt(points, **opts)[0], b)
+        for data in ([[point(255), point(256)]], [[point(255)], [point(256, need="via")]],
+                     [[point(255)], [point(256, plane_nets=["VCC", "OTHER"])]],
+                     [*points, [point(-55, missing=False)]],
+                     [*points, [point(-43.03, missing=False)]]):
+            self.assertIs(attempt(data)[0], b)
+
     def test_per_net_crossings_follow_moving_vias_and_skip_failed_seeds(self):
         def data(n, *points, ok=True):
             return dict(seed=n, ok=ok, paths=[dict(net=net, missing=bad) for net, bad in points])

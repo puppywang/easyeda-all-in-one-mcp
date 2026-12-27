@@ -2078,6 +2078,7 @@ server.registerTool("pcb_flow_analyze", {
       alignInterfaces: z.boolean().optional().describe("Try aligning matched series resistors by their IC and a recognized ESD array by its connector. With repackNeighbors and balanceSpacing, also try arranging the pair with nearby bypass capacitors. Reroute before use."),
       balanceSpacing: z.boolean().optional().describe("Try small translations within the move set. With repackNeighbors, also try reorienting tight passives and including supply capacitors within the remaining move budget."),
       startMoves: z.array(flowMove).max(100).optional().describe("Refine an offline candidate such as bestMoves. Included in maxMoves. The current PCB remains the baseline."),
+      returnFeedbackRun: z.string().optional().describe("Offline only. Recheck a previous routing run and refine its verified winner near recurring return-path gaps. Requires at least two seeds. Do not combine with startMoves or refresh=true. Reroute the returnFit candidate."),
       lock: z.array(z.string().min(1)).optional(),
     }).optional().describe("Read-only supply, crystal/load and return-path candidates. Requires a routed snapshot, floorplan and schematic. Pin assignments are held fixed for comparison. Reroute and verify before applying."),
   },

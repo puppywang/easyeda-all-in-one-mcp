@@ -25,6 +25,7 @@ from free_router.semantic import crystal_analysis, decap_analysis, diffpair_anal
 from free_router.si import run_si
 from placement_clusters import finish_clearance, repack, settle_signals
 from placement_interfaces import align_interfaces, clear_series
+from placement_returns import adjust_returns
 from placement_sites import covers, distance, fits, pad, pose, sites
 from placement_spacing import body_spacing, clock_channels, spread
 
@@ -285,7 +286,7 @@ class Planner:
             if cleared is not start:
                 yield "channels", self.candidate(cleared, refs)
 
-    def plan(self, max_moves, balance_spacing=False, repack_neighbors=False, interfaces=False):
+    def plan(self, max_moves, balance_spacing=False, repack_neighbors=False, interfaces=False, feedback=None):
         if len(self.start_refs) > max_moves:
             raise ValueError("maxMoves includes startMoves")
         sets = {}
@@ -305,6 +306,19 @@ class Planner:
                 if delta["bodySpacing"]["shortfallMil"] < candidate["bodySpacing"]["shortfallMil"]:
                     sets["spaced"] = delta
         extra = {}
+        if feedback is not None:
+            seeds = feedback["seeds"]
+            work, changes = adjust_returns(self.initial, self.initial_caps, seeds, self.start_refs, self.locked,
+                                           self.index, self.safe, max_moves, repack_neighbors)
+            points = [p for seed in seeds for p in seed["paths"]]
+            before = sum(p["missing"] for p in points)
+            after = projected(work, points)
+            if changes and after < before:
+                refs = sorted(r for r in self.board.comps if pose(work.comps[r]) != pose(self.board.comps[r]))
+                sets["returnFit"] = self.candidate(work, refs)
+            extra["returnFeedback"] = {"run": feedback["run"], "variant": feedback["variant"],
+                                       "seedCount": len(seeds), "checked": len(points), "missing": before,
+                                       "projectedMissingAtPriorVias": after, "changes": changes}
         if repack_neighbors:
             seed = sets.get("supply") or self.candidate(self.initial, self.start_refs)
             packed, extra["repackStatus"] = self.clustered(seed, max_moves, balance_spacing)
@@ -571,11 +585,12 @@ def verify_poses(board, moves):
     return refs
 
 
-def review(directory):
+def review(directory, doc=None):
     """Re-read prepared DSNs and final SES files for every routed seed, including the base."""
     from free_router.optimize import load_fixture, summary_md
 
-    doc = load_json(directory / "optimize.json")
+    if doc is None:
+        doc = load_json(directory / "optimize.json")
     expected = doc["meta"].get("seeds", doc["meta"].get("opts", {}).get("seeds"))
     if not isinstance(expected, int) or expected < 1:
         raise ValueError("Expected seed count unavailable")
@@ -626,13 +641,29 @@ def review(directory):
             "stage": "offline routed comparison; confirm DRC and connectivity in the editor before use"}
 
 
+def feedback_source(directory):
+    """Read the previous verified winner from its routes, not a copied move list."""
+    doc = load_json(directory / "optimize.json")
+    source = review(directory, doc)
+    name = source["decision"]["winner"]
+    if not name or source["expectedSeeds"] < 2:
+        raise ValueError("Return feedback requires a verified winner over at least two seeds")
+    row = next(r for r in source["rows"] if r["id"] == name)
+    entry = next(c for c in doc["candidates"] if c["id"] == name)
+    if any(not seed.get("artifactHashes") for c in (doc["base"], entry) for seed in c["routes"]):
+        raise ValueError("Return feedback requires recorded routing artifact hashes")
+    return entry["moves"], {"run": directory.name, "variant": name, "seeds": row["seeds"]}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["plan", "review"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--lock", nargs="*", default=[])
     parser.add_argument("--max-moves", type=int, default=24)
-    parser.add_argument("--start", type=Path)
+    initial = parser.add_mutually_exclusive_group()
+    initial.add_argument("--start", type=Path)
+    initial.add_argument("--return-feedback", type=Path)
     parser.add_argument("--balance-spacing", action="store_true")
     parser.add_argument("--repack-neighbors", action="store_true")
     parser.add_argument("--align-interfaces", action="store_true")
@@ -649,8 +680,10 @@ def main():
         raise ValueError("A routed snapshot is required for a return-path baseline")
     if board.source["pad_geometry"].get("estimated"):
         raise ValueError("A DSN with pad geometry is required")
-    planner = Planner(board, args.lock, load_json(args.start) if args.start else ())
-    result = planner.plan(args.max_moves, args.balance_spacing, args.repack_neighbors, args.align_interfaces)
+    start, feedback = (feedback_source(args.return_feedback) if args.return_feedback
+                       else (load_json(args.start) if args.start else (), None))
+    planner = Planner(board, args.lock, start)
+    result = planner.plan(args.max_moves, args.balance_spacing, args.repack_neighbors, args.align_interfaces, feedback)
     print(json.dumps(result, allow_nan=False, ensure_ascii=True))
 
 

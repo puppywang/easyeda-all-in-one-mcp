@@ -85,6 +85,25 @@ pcb_flow_verify_moves({
 
 验证时用位号更新 DSN 实例的坐标和角度，保留共享封装定义、底面镜像和原点偏移。移动后的焊盘需与 `board.json` 匹配，容差为 0.25 mil。每轮读取布线器完成状态、违规数、连通性和最终 SES。内核超时后写出的结果不能获胜。启用质量复核时，还会核对布线进程实际收到的板、原理图、板级配置和 DSN，并检查移动清单与实际坐标、角度以及每轮送入布线器的 DSN 焊盘是否一致。直接开启 `qualityReview` 需要完整原理图和板级配置，可以省略旧走线。
 
+## 根据上一轮布线微调回流
+
+当多个种子都在同一颗电容附近出现回流提示时，可以使用上次布线输出目录名再次分析。保留原来的 `lock` 和移动预算。以下调用会重读本地布线证据。
+
+```js
+pcb_flow_analyze({
+  workDir, refresh: false, whatif: false,
+  qualityPlan: {
+    returnFeedbackRun: routingRun, maxMoves: 50, lock: ["J1", "U1", "SW1"],
+    repackNeighbors: true, compact: true
+  }
+})
+```
+
+- `returnFeedbackRun` 使用至少两轮布线后通过复核的胜者作为 `start`。工具会重新检查快照、布线器状态、文件校验值和移动坐标。它只读已有快照，不与 `startMoves` 或 `refresh: true` 同用。原 PCB 仍是后续验证的基准。
+- 对距离覆盖范围不超过 32 mil 且至少两轮有机会覆盖的电容，尝试在一个轴向平移。最多检查 8 颗，单颗移动不超过 32 mil，供电距离仍须满足原引脚限值，增量不超过 20 mil。保留已经覆盖的换层点。启用 `repackNeighbors` 时允许同步小幅平移相邻未受保护的两脚贴片电阻，所有移动均计入 `maxMoves`。
+- `returnFeedback` 列出来源、原检查点数和缺失数、调整详情以及沿用上轮过孔位置的估算值 `projectedMissingAtPriorVias`。候选里的 `projectedMissingAtOriginalVias` 仍按最初快照计算。需要回流过孔的位置不会通过电容移动抵消。
+- 如果生成了 `returnFit`，使用本次新的 `qualityPlan.run` 验证该变体。再次布线会改变过孔位置。请在相同规则和种子下比较 `start` 与 `returnFit` 的实测值，不能把投影直接当作布线改善。
+
 ## 重读已有结果
 
 ```js

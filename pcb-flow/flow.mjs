@@ -744,10 +744,15 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
     // Routability feedback via free-router (separate Python package): attributed issues, verified
     // move suggestions and proposed placement rules for the placement agent. Analysis runs offline in Python;
     // with refresh=true the live board / tracks / DSN are snapshotted from the editor first.
-    async analyze(dir, { refresh = true, preroute = false, moves, top = 12, out, compareTo, whatif = true, render = true,
+    async analyze(dir, { refresh, preroute = false, moves, top = 12, out, compareTo, whatif = true, render = true,
       timeoutSec = 300, qualityPlan } = {}) {
       if (qualityPlan && (preroute || moves?.length))
         throw new Error("qualityPlan requires the routed baseline. Omit moves and preroute.");
+      const prior = qualityPlan?.returnFeedbackRun;
+      if (prior != null && (refresh || qualityPlan.startMoves || !/^\d{8}-\d{6}(?:-verify)?$/.test(prior)))
+        throw new Error("returnFeedbackRun expects an offline run ID without startMoves or refresh=true");
+      refresh ??= prior == null;
+      const feedback = prior && join(dir, "work", "optimize", prior);
       const files = { board: w(dir, "board.json"), tracks: w(dir, "tracks.json"), dsn: w(dir, "analyze.dsn"), sch: w(dir, "sch.json") };
       let schSnapshot = null;
       if (refresh) {
@@ -763,6 +768,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         [w(dir, "route.dsn"), w(dir, "route_raw.dsn")]).find(existsSync) || files.dsn;
       if (qualityPlan && schSnapshot && !schSnapshot.complete) throw new Error("Cannot plan from an incomplete schematic snapshot.");
       const inputs = qualityPlan && qualityInputs(dir, files.dsn);
+      if (feedback) checkRoutedInputs(feedback, inputs);
       const runsDir = w(dir, "analysis");
       mkdirSync(runsDir, { recursive: true });
       const latestFile = join(runsDir, "latest.txt");
@@ -797,15 +803,17 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
           ...(qualityPlan.balanceSpacing ? ["--balance-spacing"] : []),
           ...(qualityPlan.repackNeighbors ? ["--repack-neighbors"] : []),
           ...(qualityPlan.alignInterfaces ? ["--align-interfaces"] : []),
+          ...(feedback ? ["--return-feedback", feedback] : []),
           "--dsn", files.dsn, ...(qualityPlan.startMoves ? ["--start", start] : []),
           "--lock", ...(qualityPlan.lock || [])]);
         const file = join(outDir, "quality-plan.json");
         checkQualityInputs(dir, inputs);
+        if (feedback) checkRoutedInputs(feedback, inputs);
         writeFileSync(file, JSON.stringify({ inputs, ...plan }, null, 2));
         const { stage, baseline, returnPaths, candidates, baselineCopper: { paths, clockCopper, ...copper } } = plan;
         res.qualityPlan = { run: stamp, file, stage, baseline, bodySpacing: plan.bodySpacing,
           repackStatus: plan.repackStatus, interfaceStatus: plan.interfaceStatus, inlineStatus: plan.inlineStatus,
-          returnPaths, copper, candidates };
+          returnPaths, copper, candidates, returnFeedback: plan.returnFeedback };
       }
       const base = compareTo === "previous" ? previous : compareTo;
       if (base && existsSync(join(base, "report.json"))) {

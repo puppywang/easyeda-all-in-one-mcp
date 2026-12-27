@@ -87,6 +87,18 @@ test("stale snapshot, other PCB, incomplete schematic and corrupt plan fail befo
   assert.throws(() => qualityInputs(f.dir, f.dsn), /incomplete/);
 });
 
+test("return feedback is offline and checks the original board before reading previous routes", async t => {
+  const f = fixture(t);
+  const prior = f.folder(f.folder(f.work, "optimize"), run);
+  const base = f.folder(prior, "base");
+  f.save(base, "board.json", { comps: ["different"] });
+  const qualityPlan = { returnFeedbackRun: run };
+  await assert.rejects(flow.analyze(f.dir, { qualityPlan }), /differs from the requested board/);
+  await assert.rejects(flow.analyze(f.dir, { qualityPlan, refresh: true }), /returnFeedbackRun/);
+  await assert.rejects(flow.analyze(f.dir, { qualityPlan: { ...qualityPlan, startMoves: [move] } }), /returnFeedbackRun/);
+  await assert.rejects(flow.analyze(f.dir, { qualityPlan: { returnFeedbackRun: "../" + run } }), /returnFeedbackRun/);
+});
+
 test("prevent mixed or ambiguous routing requests before any refresh", async () => {
   await assert.rejects(flow.analyze(".", { qualityPlan: {}, moves: [move] }), /routed baseline/);
   await assert.rejects(flow.analyze(".", { qualityPlan: {}, preroute: true }), /routed baseline/);
