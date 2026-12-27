@@ -384,7 +384,7 @@ def _num(v):
     return f"{round(float(v), 4):g}"
 
 
-def prewire_block(t, spec):
+def prewire_block(t, spec, render_number=_num):
     """Build a (wiring ...) block from floorplan.json "prewires" (editor coordinates, mil).
 
     {"type": "protect", "wires": [{"net", "layer", "width", "points": [[x, y], ...]}],
@@ -416,7 +416,7 @@ def prewire_block(t, spec):
         x, y = float(p[0]), float(p[1])
         if not (math.isfinite(x) and math.isfinite(y)):
             raise ValueError("prewire coordinates must be finite")
-        return f"{_num(x + dx)} {_num(y + dy)}"
+        return f"{render_number(x + dx)} {render_number(y + dy)}"
 
     lines = []
     for w in pre.get("wires", []):
@@ -429,7 +429,7 @@ def prewire_block(t, spec):
         if len(pts) < 2:
             raise ValueError("a prewire needs at least two points")
         coords = " ".join(pt(p) for p in pts)
-        lines.append(f"    (wire (path {w['layer']} {_num(width)} {coords})\n      (net {net_ref(w['net'])})\n      (type {kind})\n    )")
+        lines.append(f"    (wire (path {w['layer']} {render_number(width)} {coords})\n      (net {net_ref(w['net'])})\n      (type {kind})\n    )")
     for v in pre.get("vias", []):
         ps = v.get("padstack", "via0")
         if ps not in padstacks:

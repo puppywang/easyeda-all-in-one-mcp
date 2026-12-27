@@ -2151,6 +2151,10 @@ server.registerTool("pcb_flow_verify_moves", {
     fromPlan: z.object({
       run: z.string(), variants: z.array(z.string().min(1)).min(1).optional(),
     }).optional().describe("Use pcb_flow_analyze qualityPlan.run and optional candidate names. Checks the snapshot, reroutes offline and includes qualityReview. Omit refresh and candidates."),
+    retainPairs: z.object({
+      run: z.string().regex(/^\d{8}-\d{6}-verify$/),
+      positiveNets: z.array(z.string().min(1)).min(1),
+    }).optional().describe("Only with fromPlan. Recheck an original verification of these layouts. Retain whole, within-budget outer-layer pairs (by positive net name) from one via-free pair routing per layout. Requires identical prepared DSNs. Reroute other nets and verify the retained copper in every SES."),
     qualityReview,
     reviewRun: z.string().optional().describe("Offline review of an existing optimize run ID like 20261227-121030-verify. Omit candidates and seeds. Does not access the editor or reroute."),
     refresh: z.boolean().optional().describe("re-read board, raw DSN and schematic from the editor first (default true)"),

@@ -847,7 +847,14 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
 
     // Route the current layout and each candidate move set with Freerouting (several seeds) and compare; a set
     // wins only beyond the seed noise (tie margin). Use it before applying moves that were not verified this way.
-    async verifyMoves(dir, { candidates, fromPlan, refresh, seeds, jobs, timeoutSec = 1800, seedTimeoutSec, qualityReview = false, reviewRun } = {}) {
+    async verifyMoves(dir, { candidates, fromPlan, refresh, seeds, jobs, timeoutSec = 1800, seedTimeoutSec, qualityReview = false, reviewRun, retainPairs } = {}) {
+      if (retainPairs != null) {
+        const nets = retainPairs.positiveNets;
+        if (!fromPlan || candidates || reviewRun != null || refresh || !/^\d{8}-\d{6}-verify$/.test(retainPairs.run)
+            || !Array.isArray(nets) || !nets.length || nets.some(n => typeof n !== "string" || !n.trim())
+            || new Set(nets).size !== nets.length)
+          throw new Error("retainPairs requires fromPlan, a verification ID and distinct positive net names, offline only");
+      }
       if (reviewRun != null) {
         if (candidates || fromPlan || refresh || seeds != null || jobs != null || seedTimeoutSec != null || !/^\d{8}-\d{6}(?:-verify)?$/.test(reviewRun))
           throw new Error("reviewRun requires one existing run ID only, without candidates, refresh=true or seeds");
@@ -888,6 +895,7 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
       }
       const raw = plannedDsn ?? await snapshotForRouting(dir, refresh ?? true, qualityReview);
       const inputs = qualityReview && qualityInputs(dir, raw, { tracks: false });
+      if (retainPairs) checkRoutedInputs(join(dir, "work", "optimize", retainPairs.run), inputs);
       const outDir = createRun(w(dir, "optimize"), "-verify");
       const files = names.map((n) => {
         const f = join(outDir, `${n.replace(/[^\w.-]+/g, "_")}.json`);
@@ -895,10 +903,12 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         return f;
       });
       const args = ["verify", "--work", dir, "--dsn-prep", join(FLOW_DIR, "dsn_prep.py"), "--dsn", raw, "--out", outDir,
-        "--history", w(dir, "history.json"), "--moves", ...files];
+        ...(retainPairs ? [] : ["--history", w(dir, "history.json")]), "--moves", ...files];
       if (seeds != null) args.push("--seeds", String(seeds));
       if (jobs != null) args.push("--jobs", String(jobs));
-      await freeRouterAsync(args, timeoutSec, seedTimeoutSec);
+      await freeRouterAsync(args, timeoutSec, seedTimeoutSec, retainPairs && {
+        run: retainPairs.run, positiveNets: retainPairs.positiveNets, variants: names,
+      });
       if (inputs) checkRoutedInputs(outDir, inputs);
       return optimizeResult(outDir, qualityReview);
     },
@@ -965,9 +975,13 @@ async function optimizeResult(outDir, qualityReview) {
       if (id || existsSync(join(outDir, name + ".json")))
         writeFileSync(join(outDir, name + ".json"), JSON.stringify(moves(id), null, 2));
     }
-    const rows = full.rows.map(({ id, frozenPins, bodySpacing, mean, seeds, reasons, pairBudget,
+    const rows = full.rows.map(({ id, frozenPins, bodySpacing, mean, seeds, reasons, pairBudget, retainedPairs,
       repeatedReturns = [], returnByNet = [], worstPairCopper = [] }) => ({
       id, frozenPins, bodySpacing, mean, reasons, pairBudget, repeatedReturnCount: repeatedReturns.length,
+      ...(retainedPairs ? { retainedPairs: {
+        run: retainedPairs.run, seed: retainedPairs.seed, lengthsMm: retainedPairs.lengthsMm,
+        matchedSeeds: seeds.filter(s => s.retainedPairsMatch).length,
+      } } : {}),
       returnByNet: returnByNet.filter(r => r.missing).slice(0, 3),
       pairsOverBudget: worstPairCopper.filter(p => p.padsP === p.padsN && p.deltaMm > p.budgetMm)
         .map(({ p, n, deltaMm, budgetMm, seed }) => ({ p, n, deltaMm, budgetMm, seed })),
@@ -992,10 +1006,11 @@ function killTree(child) {
 
 // free-router runs that take minutes (optimize / verify): async, so the server stays responsive, and on timeout
 // the whole process tree is killed.
-function freeRouterAsync(args, timeoutSec, seedTimeoutSec) {
+function freeRouterAsync(args, timeoutSec, seedTimeoutSec, retainPairs) {
   return new Promise((resolve, reject) => {
     const child = spawn(PY, ["-I", "-B", "-X", "utf8", join(FLOW_DIR, "placement_runner.py"), ...args], {
-      env: { ...process.env, PYTHONIOENCODING: "utf-8", EASYEDA_MCP_SEED_TIMEOUT_SEC: String(seedTimeoutSec ?? 300) },
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", EASYEDA_MCP_SEED_TIMEOUT_SEC: String(seedTimeoutSec ?? 300),
+        EASYEDA_MCP_RETAIN_PAIRS: retainPairs ? JSON.stringify(retainPairs) : "" },
       stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
     let out = "", err = "", killed = false;
     const timer = setTimeout(() => { killed = true; killTree(child); }, timeoutSec * 1000);

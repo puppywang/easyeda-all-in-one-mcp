@@ -1,4 +1,5 @@
 """Geometry and review tests. All examples are synthetic and offline."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from layout_quality import (Planner, layer_use, missing_signal_copper, pair_copp
                             trace_geometry, verify_poses, worst_pair_copper)
 from placement_clusters import finish_clearance, load_cost, pack, repack, settle_signals, switch_target
 from placement_interfaces import align_interfaces, clear_series, path_offset, protected_pairs
+from placement_pairs import changed_nets, choose_pairs, covered, keep_on_prepare, protected_dsn, read_pairs
 from placement_returns import adjust_returns
 from placement_sites import aligned, covers, distance, fits, pad, site_axis, sites
 from placement_runner import VerifiedGeometry, check_pads, gate_decision, guarded_decider, replace_places, route_status
@@ -55,6 +57,87 @@ def raw_board():
                     pins=[dict(n="1", net="VCC", x=a[0], y=a[1]), dict(n="2", net="GND", x=b[0], y=b[1])])
     return {"comps": [part("C1", 20, 20, (5, 20), (25, 20), 0),
                       part("C2", 115, 120, (115, 130), (115, 110), 270)]}
+
+
+class RetainedPairTests(unittest.TestCase):
+    @staticmethod
+    def sample(seed, length=30, delta=1):
+        copper = [{"p": p, "n": n, "padsP": 4, "padsN": 4, "deltaMm": delta, "budgetMm": 2}
+                  for p, n in [("VCC", "GND"), ("B+", "B-")]]
+        traces = {n: {"lengthMm": length, "segments": [[15.001, 10, 15.006, 10, 5, "Top"]], "vias": []}
+                  for n in ("VCC", "GND", "B+", "B-")}
+        return dict(seed=seed, ok=True, pairCopper=copper, pairTraces=traces,
+                    artifactHashes={"route.dsn": hashlib.sha256(DSN.encode()).hexdigest()})
+
+    def test_pair_choice_uses_a_single_seed_for_all_nets_and_both_legs(self):
+        a, b, c = self.sample(1, 5), self.sample(2, 30, 2), self.sample(3, 30, 1)
+        a["pairCopper"][1]["deltaMm"] = 4
+        row = dict(mean={"score": 3}, seeds=[a, b, c])
+        self.assertEqual(choose_pairs(row, ["VCC"])["seed"], 1)
+        result = choose_pairs(row, ["VCC", "B+"])
+        self.assertEqual(result["seed"], 3)
+        self.assertEqual(set(result["segments"]), {"VCC", "GND", "B+", "B-"})
+        c["pairTraces"]["B-"]["vias"] = [[0, 0, 24, 12]]
+        self.assertEqual(choose_pairs(row, ["VCC", "B+"])["seed"], 2)
+        b["pairTraces"]["VCC"]["segments"][0][-1] = "Bottom"
+        with self.assertRaisesRegex(ValueError, "No single verified seed"):
+            choose_pairs(row, ["VCC", "B+"])
+
+    def test_pair_choice_rejects_unverified_ambiguous_or_unsupported_routes(self):
+        row = dict(mean={"score": 5}, seeds=[self.sample(1), self.sample(2)])
+        for names in (["missing"], ["VCC", "VCC"], ["GND"]):
+            with self.assertRaises(ValueError):
+                choose_pairs(row, names)
+        for bad in ({**row, "mean": None}, {**row, "seeds": [self.sample(1)]}):
+            with self.assertRaises(ValueError):
+                choose_pairs(bad, ["VCC"])
+        row["seeds"][0]["pairCopper"][0]["padsP"] = 3
+        row["seeds"][1]["pairTraces"]["VCC"]["segments"][0][-1] = "Inner1"
+        with self.assertRaises(ValueError):
+            choose_pairs(row, ["VCC"])
+        with self.assertRaisesRegex(ValueError, "verification ID"):
+            read_pairs(Path("."), {"run": "other"})
+
+    def test_dsn_reuse_is_bound_to_prepared_bytes_and_preserves_the_grid(self):
+        keep = choose_pairs(dict(mean={"score": 1}, seeds=[self.sample(1), self.sample(2)]), ["VCC"])
+        spec = dict(dsn_offset_x=1500, dsn_offset_y=20)
+        text = protected_dsn(DSN.encode(), spec, keep)
+        self.assertIn("(path TopLayer 5 1515.001 30 1515.006 30)", text)
+        self.assertEqual(text.count("(type protect)"), 2)
+        self.assertNotIn("prewires", spec)
+        with self.assertRaisesRegex(ValueError, "differs"):
+            protected_dsn((DSN+" ").encode(), spec, keep)
+        with self.assertRaisesRegex(ValueError, "clean DSN"):
+            protected_dsn(DSN.encode(), {**spec, "prewires": {"type": "protect"}}, keep)
+        with TemporaryDirectory() as temp:
+            base = Path(temp) / "base"
+            base.mkdir()
+            (base / "floorplan.json").write_text(json.dumps(spec), encoding="utf-8")
+            dst = Path(temp) / "test.dsn"
+
+            def prepare(cfg, fixture, path, planes):
+                path.write_bytes(DSN.encode())
+                return {"log": "ok"}
+
+            result = keep_on_prepare(prepare, {"base": keep})({}, base, dst)
+            self.assertEqual(result, {"log": "ok"})
+            self.assertEqual(dst.read_text(encoding="utf-8"), text)
+
+    def test_trace_comparison_accepts_splits_but_detects_gaps_width_layer_and_new_copper(self):
+        a = [0, 0, 10, 0, 5, "Top"]
+        b = [0, 0, 6, 0, 5, "Top"]
+        c = [10, 0, 6, 0, 5, "Top"]
+        self.assertTrue(covered(a, [b, c]))
+        self.assertFalse(covered(a, [b, [10, 0, 6.01, 0, 5, "Top"]]))
+        self.assertFalse(covered(a, [[0, 0, 10, 0, 4, "Top"]]))
+        self.assertFalse(covered(a, [[0, 0, 10, 0, 5, "Bottom"]]))
+        keep = {"segments": {"N": [a]}, "lengthsMm": {"N": 0.254}}
+        trace = {"segments": [c, b], "vias": [], "lengthMm": 0.254}
+        self.assertEqual(changed_nets(keep, {"N": trace}), [])
+        for update in ({"segments": [b]}, {"lengthMm": 0.2}, {"vias": [[0, 0, 24, 12]]},
+                       {"segments": [a, [0, 0, 0, 5, 5, "Top"]]}):
+            self.assertEqual(changed_nets(keep, {"N": {**trace, **update}}), ["N"])
+        self.assertEqual(changed_nets(keep, {}), ["N"])
 
 
 class PlacementTests(unittest.TestCase):

@@ -196,11 +196,13 @@ def gate_decision(decision, failed, candidates):
     return decision
 
 
-def guarded_decider(decide, out, expected):
+def guarded_decider(decide, out, expected, retained=None):
     def checked(base, candidates, *args, **kwargs):
         decision = decide(base, candidates, *args, **kwargs)
         failed = set()
         for layout in [base, *candidates]:
+            if retained:
+                layout["retainedPairs"] = retained[layout["id"]]
             name, rows = layout["id"], layout["routes"]
             if sorted(r["seed"] for r in rows) != list(range(1, expected + 1)):
                 failed.add(name)
@@ -223,7 +225,12 @@ if __name__ == "__main__":
     parser.add_argument("--seeds", type=int, default=4)
     options, _ = parser.parse_known_args()
     calib.FixtureGeometry = VerifiedGeometry
-    optimize.decide = guarded_decider(optimize.decide, options.out, options.seeds)
+    retained = None
+    if os.environ.get("EASYEDA_MCP_RETAIN_PAIRS"):
+        from placement_pairs import keep_on_prepare, read_pairs
+        retained = read_pairs(options.out.parent, json.loads(os.environ["EASYEDA_MCP_RETAIN_PAIRS"]))
+        calib.bench.prepare_dsn = keep_on_prepare(calib.bench.prepare_dsn, retained)
+    optimize.decide = guarded_decider(optimize.decide, options.out, options.seeds, retained)
     # The CLI's overall timeout and the underlying 300 s per-seed limit are
     # independent. Only change the budget passed to this worker's router.
     original_route = calib.route_one

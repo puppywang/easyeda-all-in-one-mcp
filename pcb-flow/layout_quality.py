@@ -25,6 +25,7 @@ from free_router.semantic import crystal_analysis, decap_analysis, diffpair_anal
 from free_router.si import run_si
 from placement_clusters import finish_clearance, repack, settle_signals
 from placement_interfaces import align_interfaces, clear_series
+from placement_pairs import changed_nets
 from placement_returns import adjust_returns
 from placement_sites import covers, distance, fits, pad, pose, sites
 from placement_spacing import body_spacing, clock_channels, spread
@@ -619,9 +620,16 @@ def review(directory, doc=None):
             if refs and seed.get("checkedPads") != proof.get("checkedPads"):
                 seed["ok"] = False
                 seed["reasons"].append("prepared DSN pad count differs from placement check")
+            if c.get("retainedPairs"):
+                changed = changed_nets(c["retainedPairs"], seed.get("pairTraces", {}))
+                seed["retainedPairsMatch"] = not changed
+                if changed:
+                    seed["ok"] = False
+                    seed["reasons"].append("retained copper changed in SES: " + ", ".join(changed))
             seeds.append(seed)
         rows.append({"id": label, "frozenPins": stats(*frozen), "reassigned": stats(*layout(board)),
                      "bodySpacing": body_spacing(board),
+                     "retainedPairs": {k: v for k, v in c.get("retainedPairs", {}).items() if k != "segments"} or None,
                      "decoupling": frozen[0], "clocks": frozen[1], "placementCheck": proof,
                      "seeds": seeds, "mean": summarize_seeds(seeds, expected), "worstPairCopper": worst_pair_copper(seeds),
                      "repeatedReturns": repeated_returns(seeds), "returnByNet": return_by_net(seeds),

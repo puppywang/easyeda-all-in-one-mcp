@@ -69,6 +69,14 @@ test("missing, failed or inconsistent pair measurements never qualify for all-se
   }
 });
 
+test("summaries distinguish retained pair reroutes from independent routings", () => {
+  const original = budgetRow("fast", [5, 6, 7]);
+  const kept = { ...original, retainedPairs: { seed: 2 } };
+  assert.doesNotMatch(screenBudgets(original).summary, /保留走线/);
+  assert.match(screenBudgets(kept).summary, /保留走线.*fast 取第 2 轮/);
+  assert.deepEqual(screenBudgets(kept).withinPairBudget, ["fast"]);
+});
+
 test("observation-only and empty rows are not evidence of compliance", () => {
   const row = budgetRow("fast", [9, 9, 9], { padsN: 1, padsP: 1 });
   for (const expected of [2, 0]) {
@@ -164,6 +172,20 @@ test("return feedback is offline and checks the original board before reading pr
   await assert.rejects(flow.analyze(f.dir, { qualityPlan, refresh: true }), /returnFeedbackRun/);
   await assert.rejects(flow.analyze(f.dir, { qualityPlan: { ...qualityPlan, startMoves: [move] } }), /returnFeedbackRun/);
   await assert.rejects(flow.analyze(f.dir, { qualityPlan: { returnFeedbackRun: "../" + run } }), /returnFeedbackRun/);
+});
+
+test("pair retention requires an offline source, a plan and unambiguous positive nets", async t => {
+  const f = fixture(t);
+  const retainPairs = { run: run + "-verify", positiveNets: ["D+"] };
+  const fromPlan = { run, variants: ["clock"] };
+  for (const opts of [
+    { retainPairs }, { retainPairs, fromPlan, candidates: {} }, { retainPairs, fromPlan, refresh: true },
+    { retainPairs, fromPlan, reviewRun: run }, { fromPlan, retainPairs: { ...retainPairs, run: "../" + run } },
+    ...[[], ["D+", "D+"], [" "]].map(positiveNets => ({ fromPlan, retainPairs: { ...retainPairs, positiveNets } })),
+  ]) await assert.rejects(flow.verifyMoves(f.dir, opts), /retainPairs/);
+  const base = f.folder(f.folder(f.folder(f.work, "optimize"), retainPairs.run), "base");
+  f.save(base, "board.json", { comps: [{ des: "U1" }] });
+  await assert.rejects(flow.verifyMoves(f.dir, { fromPlan, retainPairs }), /snapshot differs/);
 });
 
 test("prevent mixed or ambiguous routing requests before any refresh", async () => {

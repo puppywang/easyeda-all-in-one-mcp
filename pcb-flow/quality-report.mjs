@@ -38,6 +38,12 @@ export function reportPairBudgets(review) {
   const better = new Set(decisions.filter(r => r.verdict === "better").map(r => r.id));
   const withinPairBudget = rows.filter(r => better.has(r.id) && r.pairBudget.status === "within").map(r => r.id);
   const notes = [];
+  const retained = rows.filter(r => r.retainedPairs);
+  if (retained.length) {
+    const sources = retained.map(r => r.id + " 取第 " + r.retainedPairs.seed + " 轮");
+    notes.push("**保留走线的复测**　" + sources.join("，") + "。本次复用已选差分线对，其他网络重新布线。"
+      + "请结合原始自由布线结果判断稳定性。");
+  }
   for (const { id, pairBudget: b } of rows) {
     if (id !== winner && id !== winner_small) continue;
     if (b.status === "over") {

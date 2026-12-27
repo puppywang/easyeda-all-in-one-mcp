@@ -106,6 +106,25 @@ pcb_flow_analyze({
 - `returnFeedback` 列出来源、原检查点数和缺失数、调整详情以及沿用上轮过孔位置的估算值 `projectedMissingAtPriorVias`。候选里的 `projectedMissingAtOriginalVias` 仍按最初快照计算。需要回流过孔的位置不会通过电容移动抵消。
 - 如果生成了 `returnFit`，使用本次新的 `qualityPlan.run` 验证该变体。再次布线会改变过孔位置。请在相同规则和种子下比较 `start` 与 `returnFit` 的实测值，不能把投影直接当作布线改善。
 
+## 保留已验证的平面差分走线
+
+同一布局重复布线时，如果少数轮次中接口线对绕行，可以保留其中一轮已满足预算的走线，再让布线器处理其余网络。先完成上面的自由布线验证，再复用同一 `analysisRun` 和变体名。下面的网络名仅为示例，使用实际 `pairCopper` 中的 `p` 值。
+
+```js
+pcb_flow_verify_moves({
+  workDir,
+  fromPlan: { run: analysisRun, variants: ["clearance"] },
+  retainPairs: { run: routingRun, positiveNets: ["DATA_P", "DATA_P_CON"] },
+  seeds: 5, jobs: 2, seedTimeoutSec: 600, timeoutSec: 4800
+})
+```
+
+- `retainPairs` 仅用于 `fromPlan` 离线验证。来源须为同一工作目录内的原始验证，至少两个种子，基准和所有选中布局都要有完整的布线记录及校验值。已有 `prewires` 的板或上轮已经保留差分走线的结果不能作为来源。
+- 基准和候选按相同规则各选一轮。所有请求的线对都必须在同一轮内满足各自预算，每一对的两条网络在同一外层、无过孔、焊盘数相同且每侧至少两个。先选这些网络合计铜长最短的一轮，再按最大总长差和种子序号排序。禁止跨轮拼线。
+- 每次注入前校验准备后的 DSN 与来源逐字节一致。仅在本轮的布线输入里保护所选铜线，保持原板、板级配置和源 SES 不变。该组结果单独复核，不写入普通布局的搜索历史。
+- 工具摘要中每行的 `retainedPairs` 给出来源编号、所选种子、各网铜长及 `matchedSeeds`。逐轮检查输出 SES 的层、宽度、过孔和中心线，允许等价拆段、合段或反向。中心线容差为 0.002 mil，单网总长误差不超过 0.002 mm。任一轮缺线或铜线改变都会阻止该布局通过。完整文件另存 `sourceHashes` 和逐轮 `retainedPairsMatch`。
+- 这项复测检验保留关键线以后其余网络的可布通性。单独报告原始自由布线的超限轮次。测量平面总长差无法确认走线耦合、阻抗及端到端时延，仍需在设计副本中复核。
+
 ## 重读已有结果
 
 ```js
