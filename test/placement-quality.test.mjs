@@ -7,12 +7,79 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkRoutedInputs, compactQualityPlan, qualityInputs, readQualityPlan } from "../pcb-flow/quality-inputs.mjs";
+import { reportPairBudgets } from "../pcb-flow/quality-report.mjs";
 import { makeFlow } from "../pcb-flow/flow.mjs";
 
 const never = () => assert.fail("offline validation reached the editor");
 const flow = makeFlow({ evalFn: never, cdpSend: never, openDocumentWait: never });
 const run = "20261201-010203";
 const move = { ref: "C5", x: -50, y: 15, rot: 90 };
+
+function budgetRow(id, lengths, pair = {}) {
+  return { id, mean: { score: 10 }, seeds: lengths.map((deltaMm, i) => ({
+    ok: true, seed: i + 1,
+    pairCopper: [
+      { p: "P", n: "N", padsP: 4, padsN: 4, budgetMm: 10, deltaMm, ...pair },
+      { p: "A", n: "B", padsP: 2, padsN: 3, budgetMm: 10, deltaMm: 70 },
+    ],
+  })) };
+}
+
+function screenBudgets(...rows) {
+  return reportPairBudgets({
+    summary: "original summary", rows, expectedSeeds: 3,
+    decision: { winner: "fast", winner_small: "tight", rows: rows.map(r => ({
+      id: r.id, verdict: r.id === "rejected" ? "rejected" : "better",
+    })) },
+  });
+}
+
+test("relative gains expose every over-budget seed and keep the all-seed screen independent", () => {
+  const fastest = budgetRow("fast", [12, 5, 15]);
+  const tight = budgetRow("tight", [10, 10, 9]);
+  tight.seeds[1].pairCopper.reverse();
+  const result = screenBudgets(fastest, tight, budgetRow("rejected", [1, 2, 1]));
+  assert.deepEqual(result.withinPairBudget, ["tight"]);
+  assert.equal(result.decision.winner, "fast");
+  assert.deepEqual(result.rows[0].pairBudget, {
+    status: "over", checkedPairs: 1, observedOnly: 1, overSeeds: [1, 3],
+  });
+  assert.equal(result.rows[1].pairBudget.status, "within");
+  assert.match(result.summary, /fast .*1、3 .*pairsOverBudget/);
+  assert.ok(result.summary.endsWith("original summary"));
+  assert.equal(fastest.pairBudget, undefined);
+  assert.doesNotMatch(screenBudgets(tight).summary, /pairsOverBudget/);
+  assert.match(screenBudgets(budgetRow("tight", [6, 12, 2])).summary, /tight .*2 .*pairsOverBudget/);
+});
+
+test("missing, failed or inconsistent pair measurements never qualify for all-seed screening", () => {
+  for (const change of [
+    r => r.seeds.pop(), r => { r.seeds[1].seed = 1; }, r => { r.seeds[2].ok = false; },
+    r => { r.mean = null; }, r => r.seeds[1].pairCopper.pop(),
+    r => { r.seeds[1].pairCopper[0].budgetMm = 11; }, r => { r.seeds[0].pairCopper[1].padsN = 5; },
+    r => { r.seeds[0].pairCopper[0].deltaMm = NaN; }, r => { delete r.seeds[2].pairCopper; },
+    r => r.seeds[0].pairCopper.push(r.seeds[0].pairCopper[0]),
+  ]) {
+    const data = budgetRow("fast", [2, 3, 4]);
+    change(data);
+    const result = screenBudgets(data);
+    assert.deepEqual(result.withinPairBudget, []);
+    assert.equal(result.rows[0].pairBudget.status, "incomplete");
+    assert.match(result.summary, /无法确认预算/);
+  }
+});
+
+test("observation-only and empty rows are not evidence of compliance", () => {
+  const row = budgetRow("fast", [9, 9, 9], { padsN: 1, padsP: 1 });
+  for (const expected of [2, 0]) {
+    const result = screenBudgets(row);
+    assert.deepEqual(result.withinPairBudget, []);
+    assert.deepEqual(result.rows[0].pairBudget, {
+      status: "not_applicable", checkedPairs: 0, observedOnly: expected, overSeeds: [],
+    });
+    for (const s of row.seeds) s.pairCopper = [];
+  }
+});
 
 test("compact MCP plans keep the run ID and quality metrics without copying placement coordinates", () => {
   const original = { run, file: "quality-plan.json", returnPaths: { checked: 9, missing: 5, byNet: { DIN: 5 } },

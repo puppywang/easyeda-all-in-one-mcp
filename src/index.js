@@ -2102,7 +2102,7 @@ flowTool("pcb_flow_apply_moves", "Apply component moves in the editor",
   "(routing is invalid after a placement change) and refreshes work/board.json. Re-route afterwards.",
   { workDir, moves: z.array(flowMove) }, ({ workDir, moves }) => flow.applyMoves(workDir, moves));
 
-const qualityReview = z.boolean().optional().describe("Review each routed SES and prepared DSN. Require improvements to pass both routing and layout checks. qualityReview.routingWinner retains the routing-only result.");
+const qualityReview = z.boolean().optional().describe("Review each routed SES and prepared DSN. winner is relative to the base. qualityReview.withinPairBudget lists improving layouts with comparable differential copper lengths within budget across every seed. routingWinner retains the routing-only result.");
 const routingJobs = z.number().int().min(1).max(8).optional().describe("Maximum concurrent Freerouting jobs (default 8). Reduce this on a shared or memory-limited machine.");
 const seedTimeoutSec = z.number().int().min(15).max(7200).optional().describe("Freerouting budget per layout and seed in seconds (default 300). timeoutSec still caps the entire routing job.");
 server.registerTool("pcb_flow_optimize", {

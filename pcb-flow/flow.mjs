@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { ensureRouter, routerName, routerStatus, routerUserData, ROUTERS, DEFAULT_ROUTER } from "./routers.mjs";
 import { runPython } from "./run-python.mjs";
 import { checkQualityInputs, checkRoutedInputs, qualityInputs, readQualityPlan } from "./quality-inputs.mjs";
+import { reportPairBudgets } from "./quality-report.mjs";
 import { routingBudget, localJarRuntime, mapRoutingJobs, canImportRoute, routeImportGate, routerExecutionStatus, routeExecutionFields } from "./router-runtime.mjs";
 import { dsnTranslationFromOutline, isNonCentred, requireDsnTranslation } from "./board-coordinates.mjs";
 import { importRoutedSession } from "./import-routing.mjs";
@@ -954,7 +955,7 @@ async function optimizeResult(outDir, qualityReview) {
   let summary = readFileSync(join(outDir, "summary.md"), "utf-8");
   let review;
   if (qualityReview) {
-    const full = await runQuality("review", outDir);
+    const full = reportPairBudgets(await runQuality("review", outDir));
     doc.decision = full.decision;
     summary = full.summary;
     const file = join(outDir, "quality-review.json");
@@ -964,9 +965,9 @@ async function optimizeResult(outDir, qualityReview) {
       if (id || existsSync(join(outDir, name + ".json")))
         writeFileSync(join(outDir, name + ".json"), JSON.stringify(moves(id), null, 2));
     }
-    const rows = full.rows.map(({ id, frozenPins, bodySpacing, mean, seeds, reasons,
+    const rows = full.rows.map(({ id, frozenPins, bodySpacing, mean, seeds, reasons, pairBudget,
       repeatedReturns = [], returnByNet = [], worstPairCopper = [] }) => ({
-      id, frozenPins, bodySpacing, mean, reasons, repeatedReturnCount: repeatedReturns.length,
+      id, frozenPins, bodySpacing, mean, reasons, pairBudget, repeatedReturnCount: repeatedReturns.length,
       returnByNet: returnByNet.filter(r => r.missing).slice(0, 3),
       pairsOverBudget: worstPairCopper.filter(p => p.padsP === p.padsN && p.deltaMm > p.budgetMm)
         .map(({ p, n, deltaMm, budgetMm, seed }) => ({ p, n, deltaMm, budgetMm, seed })),
@@ -974,7 +975,7 @@ async function optimizeResult(outDir, qualityReview) {
         ({ net, need, centerMil, seeds, limitMil, nearestMaxMil })),
       failedSeeds: seeds.filter(s => !s.ok).map(s => ({ seed: s.seed, reasons: s.reasons })) }));
     review = { file, stage: full.stage, expectedSeeds: full.expectedSeeds, eligible: full.eligible,
-      routingWinner: full.decision.routingWinner, rows };
+      routingWinner: full.decision.routingWinner, withinPairBudget: full.withinPairBudget, rows };
   }
   return { out: outDir, summary, winner: doc.decision?.winner ?? null,
     winnerSmall: doc.decision?.winner_small ?? null, decision: doc.decision,
