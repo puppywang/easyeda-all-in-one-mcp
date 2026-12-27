@@ -14,11 +14,14 @@ if os.environ.get("FREE_ROUTER_HOME"):
 from free_router.dsn import read_dsn
 from free_router.model import Board, Comp, Pad, Seg, Via
 from free_router.optimize import load_fixture, write_candidate
-from layout_quality import (Planner, aligned, covers, fits, layer_use, pair_copper, pair_regressions,
-                            projected, quality_decision, review_reasons, site_axis, summarize_seeds,
+from layout_quality import (Planner, clock_copper, layer_use, pair_copper, pair_regressions,
+                            projected, quality_decision, review_reasons, summarize_seeds,
                             verify_poses, worst_pair_copper)
+from placement_clusters import load_cost, pack, repack, settle_signals
+from placement_interfaces import align_interfaces, protected_pairs
+from placement_sites import aligned, covers, distance, fits, pad, site_axis, sites
 from placement_runner import VerifiedGeometry, check_pads, gate_decision, guarded_decider, replace_places, route_status
-from placement_spacing import body_spacing, spread
+from placement_spacing import body_spacing, clock_channels, push_row, spread
 
 
 DSN = """(pcb "two (shared) parts"
@@ -123,6 +126,20 @@ def example():
                  source={"spec": {}, "keepouts": []}, routed=True, segs=[Seg("XIN", "Top", -10, 0, -10, -380, 5)])
 
 
+def interface_board():
+    parts = [component("J9", -600, 0, ["OUT_P", "OUT_N"]),
+             component("D7", 0, 260, ["OUT_P", "OUT_N"]),
+             component("R33", -260, 220, ["OUT_P", "IN_P"]),
+             component("R34", -200, 220, ["OUT_N", "IN_N"]),
+             component("U2", 300, 0, ["IN_P", "IN_N"])]
+    parts[1].pads.append(Pad("D7", "3", "GND", 0, 250))
+    parts[1].value = "ESD array"
+    parts[-1].pads.extend(Pad("U2", str(n+3), net, 300, -5) for n, net in enumerate(["VCC", "GND", "GPIO"]))
+    return Board((-700, -500, 700, 500), ["Top", "Bottom"], {c.ref: c for c in parts},
+                 source={"spec": {"clearance": 18}, "keepouts": []},
+                 diff_pairs=[dict(p="OUT_P", n="OUT_N"), dict(p="IN_P", n="IN_N")])
+
+
 def seed(n):
     values = dict.fromkeys(("score_route", "score", "total_mm", "totalVias", "clockLengthMm",
                             "clockVias", "splitCritical", "noRefCriticalMm", "slotCritical",
@@ -131,6 +148,134 @@ def seed(n):
 
 
 class QualityTests(unittest.TestCase):
+    def test_clock_channel_propagates_clearance_and_stops_at_locked_neighbors(self):
+        b = example()
+        osc = b.comps["Y1"]
+        b.comps["C2"] = component("C2", 40, -380, ["XOUT", "GND"])
+        b.comps["R5"] = component("R5", 88, -380, ["XOUT", "VCC"])
+        self.assertIs(push_row(b, osc, 0, 1, 18, {"C2"}, 18), b)
+        trial = push_row(b, osc, 0, 1, 18, {"C2", "R5"}, 18)
+        self.assertEqual((trial.comps["C2"].x, trial.comps["R5"].x), (48, 96))
+        self.assertEqual(b.comps["C2"].x, 40)
+        self.assertIs(push_row(b, osc, 0, 1, 50, {"C2", "R5"}, 18), b)
+        b.comps["R6"] = component("R6", 0, -410, ["GPIO", "GND"])
+        self.assertEqual(push_row(b, osc, 1, -1, 18, {"R6"}, 18).comps["R6"].y, -418)
+
+    def test_far_pad_channel_uses_trace_rules_and_honors_guards_and_pin_limits(self):
+        b = example()
+        b.source["spec"].update(clearance=18, net_rules={"default": {"clearance": 7}, "XIN": {"width": 7}})
+        b.comps["Y1"].pads.append(Pad("Y1", "3", "GND", -10, -373))
+        rows = [dict(xtal="Y1", net=n, ic_pin="U1."+str(i+1), dist=380, load_caps=[])
+                for i, n in enumerate(("XIN", "XOUT"))]
+        trial = clock_channels(b, ["C1", "C2"], [], rows, lambda *_: True)
+        self.assertEqual(trial.comps["C1"].x, -65)
+        self.assertEqual(trial.comps["C2"].x, 60)
+        self.assertIs(clock_channels(b, ["C1"], [], rows, lambda *_: False), b)
+        self.assertIs(clock_channels(b, ["C2"], [], rows, lambda *_: True), b)
+        rows[0]["load_caps"] = [["C1", 60]]
+        self.assertIs(clock_channels(b, ["C1"], [], rows, lambda *_: True), b)
+        rows[0]["load_caps"] = []
+        caps = [dict(cap="C1", net="XIN", ic_pin="Y1.1", dist=60, limit=62)]
+        self.assertIs(clock_channels(b, ["C1"], caps, rows, lambda *_: True), b)
+
+    def test_shunt_pair_returns_to_the_ic_edge_with_the_capacitor_first(self):
+        b = example()
+        b.source["spec"]["clearance"] = 18
+        b.comps["C5"] = component("C5", -350, 200, ["GND", "GPIO"])
+        b.comps["R5"] = component("R5", 350, 200, ["GPIO", "VCC"])
+        clocks = [dict(ic_pin="U1.1", xtal="Y1")]
+        result = settle_signals(b, clocks, ["R5", "C5"], set())
+        self.assertIsNotNone(result)
+        cap, bias = result.comps["C5"], result.comps["R5"]
+        pin = b.pad("U1.5")
+        self.assertEqual(cap.x, bias.x)
+        self.assertEqual(pin.x, cap.x)
+        self.assertGreaterEqual(cap.bbox[1] - b.comps["U1"].bbox[3], 18)
+        self.assertGreaterEqual(bias.bbox[1] - cap.bbox[3], 18)
+        for part in (cap, bias):
+            self.assertTrue(fits(result, part))
+            self.assertLess(distance(pad(part, "GPIO"), pin), distance(pad(b.comps[part.ref], "GPIO"), pin))
+        self.assertIsNone(settle_signals(b, clocks, ["C5", "R5"], {"R5"}))
+        self.assertIsNone(settle_signals(b, clocks, ["C5"], set()))
+        b.comps["C5"].side = "Bottom"
+        self.assertIsNone(settle_signals(b, clocks, ["C5", "R5"], set()))
+
+    def test_interface_alignment_uses_topology_and_preserves_differential_order(self):
+        b = interface_board()
+        self.assertEqual(len(list(protected_pairs(b))), 1)
+        trial = align_interfaces(b, {"U2", "J9"}, {})
+        self.assertIsNotNone(trial)
+        self.assertLess(distance(trial.comps["J9"], trial.comps["D7"]), 150)
+        self.assertIs(trial.comps["J9"], b.comps["J9"])
+        self.assertIs(trial.comps["U2"], b.comps["U2"])
+        a, c = trial.comps["R33"], trial.comps["R34"]
+        self.assertLess(a.x, c.x)
+        self.assertEqual(a.y, c.y)
+        self.assertLess(distance(a, trial.comps["U2"]), 150)
+        self.assertTrue(all(fits(trial, trial.comps[r]) for r in ("R33", "R34", "D7")))
+        self.assertEqual(b.comps["D7"].x, 0)
+
+    def test_ambiguous_unknown_or_locked_interfaces_are_left_alone(self):
+        b = interface_board()
+        for part in ("R34", "D7"):
+            self.assertIsNone(align_interfaces(b, {part}, {}))
+        b.comps["D7"].value = "unclassified IC"
+        self.assertIsNone(align_interfaces(b, set(), {}))
+        b = interface_board()
+        b.comps["J10"] = component("J10", 550, 0, ["OUT_P", "OUT_N"])
+        self.assertIsNone(align_interfaces(b, set(), {}))
+        b = interface_board()
+        b.comps["TP1"] = component("TP1", 560, 0, ["IN_P", "GND"])
+        self.assertIsNone(align_interfaces(b, set(), {}))
+
+    def test_joint_assignment_prunes_dead_ends_and_respects_budget(self):
+        a = component("C3", 0, 0, ["VCC", "GND"])
+        b = component("C4", 0, 5, ["VCC", "GND"])
+        alt = component("C3", 45, 5, ["VCC", "GND"])
+        domains = {"C3": [a, alt], "C4": [b]}
+        self.assertIs(pack(domains)["C3"], alt)
+        self.assertIsNone(pack(domains, node_limit=1))
+        self.assertIsNone(pack({"C3": [a], "C4": [b]}))
+        self.assertIsNone(pack({"C4": []}))
+        b.side = "Bottom"
+        self.assertIs(pack(domains)["C3"], a)
+
+    def test_joint_assignment_prefers_clearance_but_allows_narrow_corridors(self):
+        a = component("C3", 0, 0, ["VCC", "GND"])
+        narrow = component("C4", 38, 0, ["VCC", "GND"])
+        wide = component("C4", 48, 0, ["VCC", "GND"])
+        domain = {"C3": [a], "C4": [narrow, wide]}
+        self.assertIs(pack(domain, clearance=18)["C4"], wide)
+        self.assertIs(pack({**domain, "C4": [narrow]}, clearance=18)["C4"], narrow)
+
+    def test_cluster_search_keeps_pins_locked_and_places_both_capacitors(self):
+        b = example()
+        caps = []
+        for name, x in (("C3", -350), ("C4", 350)):
+            b.comps[name] = component(name, x, 260, ["VCC", "GND"])
+            caps.append(dict(cap=name, net="VCC", bulk=False, excess=220, limit=120, ic_pin="U1.4"))
+        result, _ = repack(b, caps, [], {"U1"}, {"C3", "C4"})
+        self.assertIsNotNone(result)
+        self.assertIs(result.comps["U1"], b.comps["U1"])
+        self.assertEqual(b.comps["C3"].x, -350)
+        for name in ("C3", "C4"):
+            self.assertTrue(fits(result, result.comps[name]))
+            self.assertLessEqual(distance(pad(result.comps[name], "VCC"), b.pad("U1.4")), 120)
+        self.assertIsNone(repack(b, caps, [], {"C3", "C4"}, {})[0])
+
+    def test_site_limits_use_pad_distance_instead_of_the_soft_cost(self):
+        b = example()
+        target = b.pad("U1.4")
+        c = component("C3", -300, 250, ["VCC", "GND"])
+        b.comps[c.ref] = c
+        options = sites(b, c, target, "VCC", count=12, clearance=45, within=90, radius=120)
+        self.assertTrue(options)
+        self.assertTrue(all(distance(pad(candidate, "VCC"), target) <= 90 for candidate in options))
+        self.assertTrue(any(q.x < target.x for q in options) and any(q.x > target.x for q in options))
+        a, z = b.comps["U1"].pads[:2]
+        self.assertLess(load_cost(SimpleNamespace(x=target.x, y=target.y+20), target, a, z),
+                        load_cost(SimpleNamespace(x=target.x+20, y=target.y), target, a, z))
+
     def test_recommendation_must_match_exact_routed_poses(self):
         b = example()
         m = dict(ref="Y1", x=0, y=-380, rot=360)
@@ -269,6 +414,10 @@ class QualityTests(unittest.TestCase):
         b.vias.append(Via("XIN", -10, 0))
         self.assertEqual(layer_use(b)["XIN"]["outside"], ["Bottom"])
         self.assertEqual(layer_use(b)["XIN"]["vias"], 1)
+        copper = clock_copper(b, {"XIN"})
+        self.assertEqual(copper["XIN"]["segments"][-1], [-10, 0, -20, 0, 5, "Bottom"])
+        self.assertEqual(copper["XIN"]["vias"], [[-10, 0, 24, 12]])
+        self.assertEqual(copper["XIN"]["lengthMm"], round(390 * 0.0254, 3))
 
     def test_branched_copper_includes_all_segments_and_worst_seed(self):
         b = example()
@@ -299,6 +448,8 @@ class QualityTests(unittest.TestCase):
         base = dict(mean=mean, frozenPins=ref, constraintMil=0, illegal={}, preExisting=0)
         better = {**base, "mean": {**mean, "returnMissing": 1}}
         self.assertEqual(review_reasons(base, better, 5), [])
+        outlier = {**better, "mean": {**better["mean"], "clockWorstMm": 1}}
+        self.assertIn("clockWorstMm increased", review_reasons(base, outlier, 5))
         better["mean"]["clockVias"] += 1
         self.assertIn("clockVias increased", review_reasons(base, better, 5))
         self.assertTrue(review_reasons(base, {**better, "mean": None}, 5))

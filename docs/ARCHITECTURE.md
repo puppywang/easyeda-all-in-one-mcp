@@ -20,4 +20,5 @@
    - `pcb_flow_accept_rules` 把分析器提出的规则（按编号或类型）写进 `floorplan.json` 的 `constraints`。之后分析器会把违反它们的情况报成 `constraint` 问题、丢掉会违反它们的移动建议，优化器也不会让它们变差。`placer.py` 不读这些约束。
    - 优化和验证把移动数不多的候选的结论记到 `work/history.json`，下一轮 `pcb_flow_analyze` 不再推荐试过没用的移动。
    - `pcb_flow_verify_moves` 把给定的移动集合和原布局一起交给 Freerouting，按相同的种子逐轮比较。也可以用 `fromPlan` 复核 `pcb_flow_analyze` 生成的候选，或用 `reviewRun` 重读已完成的布线。
+   - 离线候选共用 `placement_sites.py` 的焊盘选点和边界检查。`placement_clusters.py` 有界搜索拥挤的供电和晶振区域，尝试将移开的阻容件按信号关系放回。`placement_interfaces.py` 处理可明确识别的差分接口，`placement_spacing.py` 在保持电气距离约束的前提下调整器件间距。
    - `placement_runner.py` 在独立进程内适配 free-router 的布局导出和评分。共用封装时按位号改写 DSN 实例，检查移动后的焊盘。任何一轮未通过，相关布局就不能获胜。`layout_quality.py` 读取最终 SES，另行比较去耦、晶振、间距和换层回流。详见[布局与回流复核](LAYOUT_QUALITY.md)。

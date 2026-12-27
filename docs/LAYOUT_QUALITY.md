@@ -18,6 +18,27 @@ pcb_flow_analyze({
 - 可以给 `qualityPlan.startMoves` 传入一份已有移动清单，例如 `pcb_flow_optimize` 的 `bestMoves`。工具先检查锁定器件、通孔、禁布区、器件重叠、电气距离和已接受的约束。合法清单会作为 `start` 候选，所有版本都受 `maxMoves` 总数限制。不要同时传外层 `moves` 或 `preroute: true`，两者都会让原有铜线失效。
 - `balanceSpacing: true` 在已有候选上尝试小幅平移，生成 `spaced`。仅调整移动清单中的器件，保留朝向和所在面。器件包围盒之间的硬检查采用 free-router 的 8 mil 下限，`floorplan.clearance` 是布局器的间距优化目标。`bodySpacing` 报告目标、最小距离、低于目标的器件对数和累计差额。它与铜箔安全间距分别计算。
 
+## 拥挤区域和差分接口
+
+当逐个移动仍有去耦电容超距时，可选择联合排布。下面的调用从快照开始，不需要手工给坐标。
+
+```js
+pcb_flow_analyze({
+  workDir, refresh: false, whatif: false,
+  qualityPlan: {
+    maxMoves: 50, lock: ["J1", "U1", "SW1"],
+    repackNeighbors: true, balanceSpacing: true, alignInterfaces: true
+  }
+})
+```
+
+- `repackNeighbors` 生成 `clustered`。先找超距的非大容量去耦电容，再把附近的供电引脚、晶振和负载电容一起考虑。搜索优先安排可选位置少的器件，每次试放前排除会堵住其他器件的选点。仅在去耦超距数进一步下降时保留。
+- 为腾出空间，允许调整附近未被保护的贴片电阻、电容。单颗电容无位置时，可尝试平移和旋转附近的供电芯片，限 3–16 个焊盘、中心平移至多 120 mil、最多 3 颗。通孔、已锁定器件和明确要求保留的位置始终受保护。搜索最多联合分配 40 颗电容、尝试 4000 个分配节点。查看 `repackStatus` 了解跳过原因。
+- `alignInterfaces` 生成 `interfaces`。只有在识别出唯一连接器、保护器件、两条各带一个串联电阻的信号线和同一颗芯片的差分引脚时才尝试。保护器件的值需含 ESD、TVS 或 USBLC。工具把保护阵列移近连接器，把配对电阻靠近芯片，还可调整保护器件共用网络上的下拉电阻和附近无保护约束的阻容件。请按实际电路确认串联电阻应靠近芯片。器件数量或连接关系有歧义时，保留原位置。
+- 联合排布挪动了晶振附近的阻容件时，还会尝试生成 `signals`。若旁路电容和偏置电阻接到同一颗芯片的同一引脚，会尝试让电容靠近引脚、电阻排在外侧。只从已移动的阻容件中选取，也会让可识别的单一信号配对器件相互靠近。请检查调整后的电路功能及走线路径。
+- 联合排布和间距优化同时开启时，还会尝试生成 `channels`。它按晶振附近的焊盘遮挡、走线宽度和间距，平移已经获准移动的阻容件，为晶振较远的焊盘留出引线空间。每侧最多连续推动 8 个器件、每次最多 32 mil。负载电容保持原位。实际能否缩短时钟铜线需重布验证。
+- 两个开关默认关闭。打开后仍需在返回的 `candidates` 中选择存在的名称。`interfaces` 优先接续 `clustered`，失败时可从其他可用候选起步。`signals` 需要已生成 `clustered`，并优先接续 `interfaces`。检查 `interfaceStatus`、移动清单和各自的 `frozenPins`，每个候选的总移动数都受 `maxMoves` 限制。
+
 ## 实际重布线
 
 从上一轮结果的 `qualityPlan.candidates` 中选择存在的名称。不给 `variants` 时验证全部候选。工具会核对板、走线、原理图、板级配置和 DSN 的内容校验值。输入变化时重新分析。
@@ -25,7 +46,7 @@ pcb_flow_analyze({
 ```js
 pcb_flow_verify_moves({
   workDir,
-  fromPlan: { run: analysisRun, variants: ["supply", "returns"] },
+  fromPlan: { run: analysisRun, variants: ["clustered", "interfaces"] },
   seeds: 3, jobs: 2, seedTimeoutSec: 600, timeoutSec: 4800
 })
 ```
@@ -43,6 +64,8 @@ pcb_flow_verify_moves({
 | `qualityReview.eligible` | 各轮均完整通过，去耦、时钟或回流至少一项改善，并通过其余复核条件的候选。只有布线分改善时，这个列表可能仍为空。 |
 | `frozenPins` | 对比时沿用原布局的去耦目标引脚。完整报告保留重新分配后的 `reassigned` 值。 |
 | `clockMaxMm` 和 `clockLengthMm` | 前者是晶振焊盘到 IC 引脚的最大直线距离。后者是最终 SES 中相关网络的总铜线长度，包含负载支路。 |
+| `clockWorstMm` 和 `clockWorstVias` | 各轮晶振网络总铜长和过孔数的最大值。均值或最大值任一增加都会否决候选。 |
+| `seeds[].clockCopper` | 完整报告按网络列出铜长、线段 `[x1, y1, x2, y2, width, layer]` 和过孔 `[x, y, diameter, drill]`，坐标与线径用编辑器的 mil 单位。 |
 | `projectedMissingAtOriginalVias` | 把新电容位置套到旧过孔上的估算，仅用于选点。 |
 | `returnMissing`、`returnChecked`、`returnWorst` | 从各轮新布线重新计算的平均缺失数、平均检查数和单轮最大缺失数。每个换层点的网络名、位置、参考平面和最近回流元件记录在 `seeds[].paths`。 |
 | `layerUse` | 对显式指定走线层的网络，列出实际走线层、总长度、过孔数和超出允许范围的层。 |

@@ -795,13 +795,16 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         if (qualityPlan.startMoves) writeFileSync(start, JSON.stringify(qualityPlan.startMoves, null, 2));
         const plan = await runQuality("plan", dir, ["--max-moves", String(qualityPlan.maxMoves ?? 24),
           ...(qualityPlan.balanceSpacing ? ["--balance-spacing"] : []),
+          ...(qualityPlan.repackNeighbors ? ["--repack-neighbors"] : []),
+          ...(qualityPlan.alignInterfaces ? ["--align-interfaces"] : []),
           "--dsn", files.dsn, ...(qualityPlan.startMoves ? ["--start", start] : []),
           "--lock", ...(qualityPlan.lock || [])]);
         const file = join(outDir, "quality-plan.json");
         checkQualityInputs(dir, inputs);
         writeFileSync(file, JSON.stringify({ inputs, ...plan }, null, 2));
-        const { stage, baseline, returnPaths, candidates, baselineCopper: { paths, ...copper } } = plan;
-        res.qualityPlan = { run: stamp, file, stage, baseline, bodySpacing: plan.bodySpacing, returnPaths, copper, candidates };
+        const { stage, baseline, returnPaths, candidates, baselineCopper: { paths, clockCopper, ...copper } } = plan;
+        res.qualityPlan = { run: stamp, file, stage, baseline, bodySpacing: plan.bodySpacing,
+          repackStatus: plan.repackStatus, interfaceStatus: plan.interfaceStatus, returnPaths, copper, candidates };
       }
       const base = compareTo === "previous" ? previous : compareTo;
       if (base && existsSync(join(base, "report.json"))) {

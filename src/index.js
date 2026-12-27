@@ -2072,6 +2072,8 @@ server.registerTool("pcb_flow_analyze", {
     whatif: z.boolean().optional().describe("evaluate move suggestions (default true; false is faster)"),
     qualityPlan: z.object({
       maxMoves: z.number().int().min(1).max(100).optional(),
+      repackNeighbors: z.boolean().optional().describe("Also try a bounded joint assignment for crowded supply pins. May reposition unlocked surface-mount R/C neighbors, crystal groups and small ICs. Offline candidate only."),
+      alignInterfaces: z.boolean().optional().describe("Try aligning matched series resistors by their IC and a recognized ESD array by its connector. May move nearby passives. Reroute the offline candidate before use."),
       balanceSpacing: z.boolean().optional().describe("Also try small translations within the move set to reduce shortfalls against the floorplan clearance goal without adding parts."),
       startMoves: z.array(flowMove).max(100).optional().describe("Refine an offline candidate such as bestMoves. Included in maxMoves. The current PCB remains the baseline."),
       lock: z.array(z.string().min(1)).optional(),

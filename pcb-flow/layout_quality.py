@@ -16,32 +16,21 @@ if os.environ.get("FREE_ROUTER_HOME"):
     sys.path.insert(0, os.environ["FREE_ROUTER_HOME"])
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import numpy as np
-
 from free_router import constraints
 from free_router.analyze import DEFAULTS
 from free_router.io_easyeda import load_board
 from free_router.optimize import guard_index, guard_violations, guards, locked_parts
-from free_router.placement import legal, rect_overlap, transformed, with_moves
+from free_router.placement import legal, with_moves
 from free_router.semantic import crystal_analysis, decap_analysis, diffpair_analysis
 from free_router.si import run_si
-from placement_spacing import body_spacing, obstacles, spread
+from placement_clusters import repack, settle_signals
+from placement_interfaces import align_interfaces
+from placement_sites import covers, distance, fits, pad, pose, sites
+from placement_spacing import body_spacing, clock_channels, spread
 
 
 def mm(mil):
     return round(mil * 0.0254, 3)
-
-
-def pose(c):
-    return dict(ref=c.ref, x=round(c.x, 4), y=round(c.y, 4), rot=round(c.rot % 360, 4) % 360)
-
-
-def distance(a, b):
-    return math.hypot(a.x - b.x, a.y - b.y)
-
-
-def pad(c, net):
-    return next(p for p in c.pads if p.net == net)
 
 
 def layout(board, owners=None):
@@ -70,105 +59,11 @@ def return_summary(paths):
             "byNet": dict(Counter(r["net"] for r in missing))}
 
 
-def serves(comp, path):
-    return (path["need"] == "cap" and comp.is_two_pin and
-            set(path["plane_nets"]) == {p.net for p in comp.pads})
-
-
-def covers(comp, path):
-    return serves(comp, path) and any(math.hypot(p.x - path["at"][0], p.y - path["at"][1])
-                                      <= path["limit_mil"] for p in comp.pads)
-
-
 def projected(board, paths):
     # Via-only requests cannot be solved by moving a capacitor.
     caps = [c for c in board.comps.values() if c.is_two_pin and
             (c.ref.upper().startswith("C") or "CAP" in c.fp.upper())]
     return sum(not any(covers(c, p) for c in caps) if p["need"] == "cap" else p["missing"] for p in paths)
-
-
-def keepout_boxes(board, comp):
-    for k in board.source.get("keepouts", ()):
-        if k["layer"] not in (comp.side, "signal", "all", None):
-            continue
-        if not k.get("points"):
-            raise ValueError("Missing keepout boundary")
-        xs, ys = zip(*k["points"])
-        r = k.get("radius") or 0
-        yield min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r
-
-
-def fits(board, comp):
-    if not legal(board, comp)[0] or any(rect_overlap(comp.bbox, b, 8) for b in keepout_boxes(board, comp)):
-        return False
-    return not any(other.side != comp.side and obstacles(comp, other) and rect_overlap(comp.bbox, other.bbox, 8)
-                   for other in board.comps.values())
-
-
-def aligned(p1, p2, t1, t2):
-    """Keep oscillator pads in the same order as the two MCU pins."""
-    return (p2.x - p1.x) * (t2.x - t1.x) + (p2.y - p1.y) * (t2.y - t1.y) >= 0
-
-
-def site_axis(target, low, high, axis, obstacles, step, radius=280):
-    """Also sample the legal sides of narrow gaps between footprint boxes.
-
-    Round outwards to 0.1 mil so that a saved pose still meets the 8 mil
-    body margin when the normal grid falls on either side of a corridor.
-    """
-    positions = set(range(round(target / step) * step - radius, round(target / step) * step + radius + 1, step))
-    for box in obstacles:
-        lo = math.floor((box[axis] - high - 8) * 10) / 10
-        hi = math.ceil((box[axis + 2] - low + 8) * 10) / 10
-        positions.update(v for v in (lo, hi) if abs(v - target) <= radius)
-    return np.array(sorted(positions))
-
-
-def sites(board, comp, target, net, paths=(), count=1, omit=(), clock_targets=(), step=5, radius=280):
-    """Search legal 90-degree poses by pad distance, with optional return coverage.
-
-    Filter the complete footprint bbox before materializing a few best poses.
-    Keep the same side, avoid through parts, and respect the floorplan edge.
-    """
-    obstacles = [c.bbox for c in board.comps.values() if c.ref != comp.ref and c.ref not in omit
-                 and (c.side == comp.side or any(p.through for p in c.pads))]
-    obstacles.extend(keepout_boxes(board, comp))
-    edge = board.source["spec"].get("edge_margin", 40)
-    left, bottom, right, top = board.outline
-    best = []
-    for rotation in range(0, 360, 90):
-        shape = transformed(comp, 0, 0, (comp.rot + rotation) % 360)
-        pin = pad(shape, net)
-        if any(not aligned(pin, pad(shape, n), target, t) for n, t in clock_targets):
-            continue
-        x0, y0, x1, y1 = shape.bbox
-        xx, yy = np.meshgrid(site_axis(target.x, x0, x1, 0, obstacles, step, radius),
-                             site_axis(target.y, y0, y1, 1, obstacles, step, radius))
-        x, y = xx.ravel(), yy.ravel()
-        l, b, r, t = x + x0, y + y0, x + x1, y + y1
-        ok = (l >= left + edge) & (r <= right - edge) & (b >= bottom + edge) & (t <= top - edge)
-        xmin, xmax, ymin, ymax = l.min(), r.max(), b.min(), t.max()
-        for a, u, z, v in obstacles:
-            if z + 8 < xmin or a - 8 > xmax or v + 8 < ymin or u - 8 > ymax:
-                continue
-            ok &= (l >= z + 8) | (r <= a - 8) | (b >= v + 8) | (t <= u - 8)
-        if not ok.any():
-            continue
-        sx, sy = x[ok], y[ok]
-        scores = np.hypot(sx + pin.x - target.x, sy + pin.y - target.y)
-        for n, t in clock_targets:
-            p = pad(shape, n)
-            scores = np.maximum(scores, np.hypot(sx + p.x - t.x, sy + p.y - t.y))
-        # A return-aware search may trade a little distance within the limit.
-        # Never count this projection as routed evidence.
-        for q in paths:
-            if serves(shape, q):
-                vx, vy = q["at"]
-                hit = np.minimum.reduce([np.hypot(sx + p.x - vx, sy + p.y - vy) for p in shape.pads])
-                scores -= 24 * (hit <= q["limit_mil"])
-        for i in np.argsort(scores, kind="stable")[:count]:
-            best.append((float(scores[i]), float(sx[i]), float(sy[i]), shape.rot))
-    return [transformed(comp, x, y, rot) for _, x, y, rot in sorted(best)[:count]]
 
 
 class Planner:
@@ -274,7 +169,37 @@ class Planner:
                 "bodySpacing": body_spacing(work),
                 "projectedMissingAtOriginalVias": projected(work, self.paths)}
 
-    def plan(self, max_moves, balance_spacing=False):
+    def clustered(self, seed, budget, balance):
+        start = with_moves(self.board, seed["moves"])
+        before = layout(start, self.owners)
+        work, reason = repack(start, *before, self.locked, self.index, balance)
+        if work is None:
+            return None, reason
+        refs = sorted(r for r in self.board.comps if pose(work.comps[r]) != pose(self.board.comps[r]))
+        if len(refs) > budget:
+            return None, f"joint placement needs {len(refs)} moves, maxMoves is {budget}"
+        if not self.safe(work, refs):
+            return None, "joint placement conflicts with placement, distance or accepted constraints"
+        if balance:
+            # A relocated supply owner may need a final small translation as
+            # well. Preserve its search radius and every frozen pin bound.
+            owners = {pin.partition(".")[0] for pin in self.owners.values()}
+            shifted = {r for r in refs if r in owners and pose(start.comps[r]) != pose(work.comps[r])}
+            adjust = [r for r in refs if work.comps[r].is_two_pin or r in shifted]
+
+            def valid(board, moved):
+                return (all(distance(start.comps[r], board.comps[r]) <= 120 for r in shifted)
+                        and self.safe(board, moved))
+
+            spaced = spread(work, adjust, *layout(work, self.owners), valid)
+            if self.safe(spaced, refs) and body_spacing(spaced)["shortfallMil"] < body_spacing(work)["shortfallMil"]:
+                work = spaced
+        candidate = self.candidate(work, refs)
+        if candidate["frozenPins"]["decapsFar"] >= seed["frozenPins"]["decapsFar"]:
+            return None, "joint placement did not reduce the over-limit count"
+        return candidate, reason
+
+    def plan(self, max_moves, balance_spacing=False, repack_neighbors=False, interfaces=False):
         if len(self.start_refs) > max_moves:
             raise ValueError("maxMoves includes startMoves")
         sets = {}
@@ -293,7 +218,39 @@ class Planner:
                 delta = self.candidate(spaced, refs)
                 if delta["bodySpacing"]["shortfallMil"] < candidate["bodySpacing"]["shortfallMil"]:
                     sets["spaced"] = delta
-        return {"baseline": stats(self.caps, self.clocks), "returnPaths": return_summary(self.paths),
+        extra = {}
+        if repack_neighbors:
+            seed = sets.get("supply") or self.candidate(self.initial, self.start_refs)
+            packed, extra["repackStatus"] = self.clustered(seed, max_moves, balance_spacing)
+            if packed:
+                sets["clustered"] = packed
+        if interfaces:
+            seed = (sets.get("clustered") or sets.get("spaced") or sets.get("supply") or
+                    self.candidate(self.initial, self.start_refs))
+            work = align_interfaces(with_moves(self.board, seed["moves"]), self.locked, self.index)
+            extra["interfaceStatus"] = "no supported protected pair with a closer legal placement"
+            if work is not None:
+                refs = sorted(r for r in self.board.comps if pose(work.comps[r]) != pose(self.board.comps[r]))
+                if len(refs) > max_moves:
+                    extra["interfaceStatus"] = f"interface candidate needs {len(refs)} moves, maxMoves is {max_moves}"
+                elif self.safe(work, refs):
+                    sets["interfaces"] = self.candidate(work, refs)
+                    extra["interfaceStatus"] = "matched series resistors and connector protection"
+                else:
+                    extra["interfaceStatus"] = "blocked by placement, distance or accepted constraints"
+        if repack_neighbors and "clustered" in sets:
+            source = sets.get("interfaces") or sets["clustered"]
+            refs = [m["ref"] for m in source["moves"]]
+            start = with_moves(self.board, source["moves"])
+            work = settle_signals(start, self.clocks, refs, self.locked | set(self.index))
+            if work is not None and self.safe(work, refs):
+                sets["signals"] = self.candidate(work, refs)
+                start = work
+            if balance_spacing:
+                cleared = clock_channels(start, refs, *layout(start, self.owners), self.safe)
+                if cleared is not start:
+                    sets["channels"] = self.candidate(cleared, refs)
+        return {**extra, "baseline": stats(self.caps, self.clocks), "returnPaths": return_summary(self.paths),
                 "bodySpacing": body_spacing(self.board),
                 "decoupling": self.caps, "clocks": self.clocks, "paths": self.paths,
                 "candidates": sets, "locked": sorted(self.locked),
@@ -365,6 +322,17 @@ def pair_regressions(base, row):
     return issues
 
 
+def clock_copper(board, nets):
+    """Local plot data, in editor mil. Include branches, layers and drill sizes."""
+    result = {}
+    for name in sorted(nets):
+        segs = [s for s in board.segs if s.net == name]
+        result[name] = {"lengthMm": mm(sum(s.length for s in segs)),
+                        "segments": [[s.x1, s.y1, s.x2, s.y2, s.w, s.layer] for s in segs],
+                        "vias": [[v.x, v.y, v.d, v.drill] for v in board.vias if v.net == name]}
+    return result
+
+
 def copper_summary(board, clocks):
     si = run_si(board)
     if not si["enabled"]:
@@ -372,7 +340,7 @@ def copper_summary(board, clocks):
     clocks = {row["net"] for row in clocks}
     metrics = si["metrics"]
     return {"returns": return_summary(si["return_paths"]), "paths": si["return_paths"], "layerUse": layer_use(board),
-            "pairCopper": pair_copper(board),
+            "pairCopper": pair_copper(board), "clockCopper": clock_copper(board, clocks),
             "clockLengthMm": mm(sum(s.length for s in board.segs if s.net in clocks)),
             "clockVias": sum(v.net in clocks for v in board.vias),
             "splitCritical": metrics["si_split_crit"], "noRefCriticalMm": metrics["si_noref_crit_mm"],
@@ -416,6 +384,8 @@ def summarize_seeds(seeds, expected):
     return {**{k: avg(lambda r: r[k]) for k in fields},
             "returnChecked": avg(lambda r: r["returns"]["checked"]),
             "returnMissing": avg(lambda r: r["returns"]["missing"]),
+            "clockWorstMm": max(s["clockLengthMm"] for s in seeds),
+            "clockWorstVias": max(s["clockVias"] for s in seeds),
             "returnWorst": max(r["returns"]["missing"] for r in seeds)}
 
 
@@ -428,7 +398,7 @@ def review_reasons(base, row, tie):
         if after[k] > before[k] + tie:
             issues.append(f"{k} worsened beyond {tie:g} points")
     for k in ("returnMissing", "returnWorst", "clockVias", "splitCritical", "noRefCriticalMm",
-              "slotCritical", "diffUnpairedVias", "clockLengthMm"):
+              "slotCritical", "diffUnpairedVias", "clockLengthMm", "clockWorstMm", "clockWorstVias"):
         if after[k] > before[k]:
             issues.append(f"{k} increased")
     for k in ("decapsFar", "decapMaxMm", "decapExcessMm", "clockMaxMm", "clockExcessMm", "clockLoadMaxMm"):
@@ -534,6 +504,8 @@ def main():
     parser.add_argument("--max-moves", type=int, default=24)
     parser.add_argument("--start", type=Path)
     parser.add_argument("--balance-spacing", action="store_true")
+    parser.add_argument("--repack-neighbors", action="store_true")
+    parser.add_argument("--align-interfaces", action="store_true")
     parser.add_argument("--dsn", type=Path)
     args = parser.parse_args()
     d = args.directory
@@ -548,7 +520,7 @@ def main():
     if board.source["pad_geometry"].get("estimated"):
         raise ValueError("A DSN with pad geometry is required")
     planner = Planner(board, args.lock, load_json(args.start) if args.start else ())
-    result = planner.plan(args.max_moves, args.balance_spacing)
+    result = planner.plan(args.max_moves, args.balance_spacing, args.repack_neighbors, args.align_interfaces)
     print(json.dumps(result, allow_nan=False, ensure_ascii=True))
 
 
