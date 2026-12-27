@@ -2076,7 +2076,7 @@ server.registerTool("pcb_flow_analyze", {
       compact: z.boolean().optional().describe("Return just the plan ID, file links, move counts and quality metrics. Full moves remain on disk for pcb_flow_verify_moves.fromPlan. Default false."),
       repackNeighbors: z.boolean().optional().describe("Also try a bounded joint assignment for crowded supply pins. May reposition unlocked surface-mount R/C neighbors, crystal groups and small ICs. Offline candidate only."),
       alignInterfaces: z.boolean().optional().describe("Try aligning matched series resistors by their IC and a recognized ESD array by its connector. May move nearby passives. Reroute the offline candidate before use."),
-      balanceSpacing: z.boolean().optional().describe("Also try small translations within the move set to reduce shortfalls against the floorplan clearance goal without adding parts."),
+      balanceSpacing: z.boolean().optional().describe("Try small translations within the move set. With repackNeighbors, also try reorienting tight passives and including supply capacitors within the remaining move budget."),
       startMoves: z.array(flowMove).max(100).optional().describe("Refine an offline candidate such as bestMoves. Included in maxMoves. The current PCB remains the baseline."),
       lock: z.array(z.string().min(1)).optional(),
     }).optional().describe("Read-only supply, crystal/load and return-path candidates. Requires a routed snapshot, floorplan and schematic. Pin assignments are held fixed for comparison. Reroute and verify before applying."),

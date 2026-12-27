@@ -17,7 +17,7 @@ from free_router.optimize import load_fixture, write_candidate
 from layout_quality import (Planner, layer_use, pair_copper, pair_regressions,
                             projected, quality_decision, repeated_returns, review_reasons, summarize_seeds,
                             trace_geometry, verify_poses, worst_pair_copper)
-from placement_clusters import load_cost, pack, repack, settle_signals
+from placement_clusters import finish_clearance, load_cost, pack, repack, settle_signals, switch_target
 from placement_interfaces import align_interfaces, path_offset, protected_pairs
 from placement_sites import aligned, covers, distance, fits, pad, site_axis, sites
 from placement_runner import VerifiedGeometry, check_pads, gate_decision, guarded_decider, replace_places, route_status
@@ -148,6 +148,42 @@ def seed(n):
 
 
 class QualityTests(unittest.TestCase):
+    def test_final_clearance_respects_lock_budget_pin_limit_and_existing_guards(self):
+        b = example()
+        b.source["spec"]["clearance"] = 18
+        c = b.comps["C5"] = component("C5", 0, 73, ["VCC", "GND"])
+        pin = b.pad("U1.4")
+        dist = distance(pad(c, "VCC"), pin)
+        caps = [dict(cap=c.ref, ic_pin=pin.key, dist=dist, limit=120)]
+
+        def safe(board, refs):
+            return all(fits(board, board.comps[r]) for r in refs)
+
+        self.assertIs(finish_clearance(b, caps, [], set(), safe, 0), b)
+        self.assertIs(finish_clearance(b, caps, [], {"C5"}, safe, 1), b)
+        self.assertIs(finish_clearance(b, caps, [], set(), lambda *_: False, 1), b)
+        tight = [{**caps[0], "limit": 12}]
+        self.assertIs(finish_clearance(b, tight, [], set(), safe, 1), b)
+        trial = finish_clearance(b, caps, [], set(), safe, 1)
+        self.assertIsNot(trial, b)
+        self.assertLess(body_spacing(trial)["shortPairs"], body_spacing(b)["shortPairs"])
+        self.assertLessEqual(distance(pad(trial.comps["C5"], "VCC"), pin), dist + 20)
+        self.assertEqual(b.comps["C5"].y, 73)
+        self.assertIs(b.comps["U1"], trial.comps["U1"])
+
+    def test_displaced_switch_pull_requires_a_unique_control_and_die(self):
+        b = example()
+        pull = b.comps["R5"] = component("R5", 300, 200, ["GPIO", "GND"])
+        rails = {"GND", "VCC"}
+        self.assertIsNone(switch_target(b, pull, rails, b.nets()))
+        switch = b.comps["SW4"] = component("SW4", 200, 100, ["GPIO", "GPIO"])
+        self.assertEqual(switch_target(b, pull, rails, b.nets()), switch.pads[0])
+        b.comps["SW6"] = component("SW6", 300, 100, ["GPIO", "VCC"])
+        self.assertIsNone(switch_target(b, pull, rails, b.nets()))
+        del b.comps["SW6"]
+        b.comps["TP6"] = component("TP6", 250, 300, ["GPIO", "GND"])
+        self.assertIsNone(switch_target(b, pull, rails, b.nets()))
+
     def test_repeat_summary_keeps_distinct_sites_planes_and_seed_counts(self):
         def point(x, **kw):
             return {**dict(net="DATA", need="cap", refs=["A/GND", "B/VCC"], layers=["Top", "Bottom"],

@@ -5,10 +5,12 @@ before descending so a legal pose for one pin cannot strand the next pin.
 Only unguarded R/C blockers and small supply owners may be displaced.
 """
 import math
+import re
 from collections import defaultdict
 
 import numpy as np
 from free_router.placement import rect_overlap, transformed, with_moves
+from free_router.semantic import gnd_nets, power_nets
 from placement_sites import distance, fits, keepout_boxes, pad, pose, radial_pose, sites
 from placement_spacing import gap, obstacles
 
@@ -275,8 +277,6 @@ def settle_signals(board, clocks, refs, protected):
     """Revisit displaced R/C shunts next to an oscillator. A nearby vacancy
     can still strand their signal terminal on the far side of the IC.
     """
-    from free_router.semantic import gnd_nets, power_nets
-
     rails = gnd_nets(board) | power_nets(board)
     by_signal = defaultdict(list)
     for ref in refs:
@@ -339,3 +339,73 @@ def settle_signals(board, clocks, refs, protected):
         if not todo:
             return trial
     return None
+
+
+def switch_target(board, part, rails, nets):
+    """Identify a displaced pull resistor between one switch and one IC."""
+    signals = [p.net for p in part.pads if p.net and p.net not in rails]
+    if (not re.fullmatch(r"R\d+", part.ref, re.I) or len(signals) != 1
+            or not any(p.net in rails for p in part.pads)):
+        return None
+    peers = [p for p in nets[signals[0]] if p.comp != part.ref]
+    switches = [p for p in peers if re.fullmatch(r"SW\d+", p.comp, re.I)]
+    ic = [p for p in peers if p not in switches and board.comps[p.comp].is_ic]
+    if len({p.comp for p in switches}) != 1 or len(ic) != 1 or len(peers) != len(switches)+1:
+        return None
+    return min(switches, key=lambda p: distance(p, ic[0]))
+
+
+def finish_clearance(board, caps, refs, locked, safe, budget):
+    """Try new orientations where translating a passive left a narrow gap.
+
+    Only supply capacitors and already displaced switch pulls are eligible.
+    A new pose must clear the local spacing goal, preserving the frozen target
+    pin and the existing move budget. Limit work on larger designs.
+    """
+    spacing = float(board.source["spec"].get("clearance", 8))
+    if not math.isfinite(spacing) or spacing <= 8:
+        return board
+    rails = gnd_nets(board) | power_nets(board)
+    nets = board.nets()
+    supply = {r["cap"]: r for r in caps}
+    moved = set(refs)
+    candidates = []
+    for ref in sorted((set(supply) | moved) - set(locked)):
+        part = board.comps[ref]
+        if not part.is_two_pin:
+            continue
+        cap = supply.get(ref)
+        pin = board.pad(cap["ic_pin"]) if cap else switch_target(board, part, rails, nets)
+        if pin is None or board.comps[pin.comp].side != part.side:
+            continue
+        shortest = min((float(gap(part, c)) for r, c in board.comps.items()
+                        if r != ref and obstacles(part, c)), default=spacing)
+        if shortest < spacing - 1e-6:
+            candidates.append((ref not in moved, shortest, ref, pin))
+    work = board
+    for new, _, ref, target in sorted(candidates)[:12]:
+        if new and len(moved) >= budget:
+            break
+        part = work.comps[ref]
+        others = [c for r, c in work.comps.items() if r != ref and obstacles(part, c)]
+        if all(gap(part, c) >= spacing-1e-6 for c in others):
+            continue
+        cap = supply.get(ref)
+        limit = cap["limit"] if cap else distance(pad(part, target.net), target)
+        if cap:
+            limit = min(limit, cap["dist"] + 20)
+        choices = sites(work, part, target, target.net, count=240, within=limit, radius=300, clearance=spacing)
+        options = [c for c in choices if distance(part, c) <= (120 if cap else 360) and
+                   not any(rect_overlap(c.bbox, other.bbox, spacing-1e-6) for other in others)]
+
+        def cost(c):
+            displacement = distance(c, part) * (1 if cap else 0.2)
+            return displacement + distance(pad(c, target.net), target)
+
+        for c in sorted(options, key=cost)[:12]:
+            trial = with_moves(work, [pose(c)])
+            if safe(trial, [ref]):
+                work = trial
+                moved.add(ref)
+                break
+    return work
