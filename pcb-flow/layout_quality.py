@@ -240,6 +240,30 @@ class Planner:
             return None, "joint placement did not reduce the over-limit count"
         return candidate, reason
 
+    def interface_candidate(self, seed, max_moves, inline=False):
+        start = with_moves(self.board, seed["moves"])
+        work = align_interfaces(start, self.locked, self.index, inline=inline)
+        if work is None:
+            return None, "no supported protected pair with a closer legal placement"
+        refs = sorted(r for r in self.board.comps if pose(work.comps[r]) != pose(self.board.comps[r]))
+        if len(refs) > max_moves:
+            return None, f"interface candidate needs {len(refs)} moves, maxMoves is {max_moves}"
+        if not self.safe(work, refs):
+            return None, "blocked by placement, distance or accepted constraints"
+        return self.candidate(work, refs), "matched series resistors and connector protection"
+
+    def refine_cluster(self, source, balance_spacing):
+        refs = [m["ref"] for m in source["moves"]]
+        start = with_moves(self.board, source["moves"])
+        work = settle_signals(start, self.clocks, refs, self.locked | set(self.index))
+        if work is not None and self.safe(work, refs):
+            yield "signals", self.candidate(work, refs)
+            start = work
+        if balance_spacing:
+            cleared = clock_channels(start, refs, *layout(start, self.owners), self.safe)
+            if cleared is not start:
+                yield "channels", self.candidate(cleared, refs)
+
     def plan(self, max_moves, balance_spacing=False, repack_neighbors=False, interfaces=False):
         if len(self.start_refs) > max_moves:
             raise ValueError("maxMoves includes startMoves")
@@ -265,32 +289,24 @@ class Planner:
             packed, extra["repackStatus"] = self.clustered(seed, max_moves, balance_spacing)
             if packed:
                 sets["clustered"] = packed
+        inline = None
         if interfaces:
             seed = (sets.get("clustered") or sets.get("spaced") or sets.get("supply") or
                     self.candidate(self.initial, self.start_refs))
-            work = align_interfaces(with_moves(self.board, seed["moves"]), self.locked, self.index)
-            extra["interfaceStatus"] = "no supported protected pair with a closer legal placement"
-            if work is not None:
-                refs = sorted(r for r in self.board.comps if pose(work.comps[r]) != pose(self.board.comps[r]))
-                if len(refs) > max_moves:
-                    extra["interfaceStatus"] = f"interface candidate needs {len(refs)} moves, maxMoves is {max_moves}"
-                elif self.safe(work, refs):
-                    sets["interfaces"] = self.candidate(work, refs)
-                    extra["interfaceStatus"] = "matched series resistors and connector protection"
-                else:
-                    extra["interfaceStatus"] = "blocked by placement, distance or accepted constraints"
-        if repack_neighbors and "clustered" in sets:
-            source = sets.get("interfaces") or sets["clustered"]
-            refs = [m["ref"] for m in source["moves"]]
-            start = with_moves(self.board, source["moves"])
-            work = settle_signals(start, self.clocks, refs, self.locked | set(self.index))
-            if work is not None and self.safe(work, refs):
-                sets["signals"] = self.candidate(work, refs)
-                start = work
-            if balance_spacing:
-                cleared = clock_channels(start, refs, *layout(start, self.owners), self.safe)
-                if cleared is not start:
-                    sets["channels"] = self.candidate(cleared, refs)
+            aligned, extra["interfaceStatus"] = self.interface_candidate(seed, max_moves)
+            inline, extra["inlineStatus"] = self.interface_candidate(seed, max_moves, inline=True)
+            if aligned:
+                sets["interfaces"] = aligned
+        if "clustered" in sets:
+            sets.update(self.refine_cluster(sets.get("interfaces") or sets["clustered"], balance_spacing))
+            if inline:
+                for _, refined in self.refine_cluster(inline, balance_spacing):
+                    inline = refined
+        if inline:
+            if all(inline["moves"] != p["moves"] for p in sets.values()):
+                sets["inline"] = inline
+            else:
+                extra["inlineStatus"] = "same moves as another candidate"
         return {**extra, "baseline": stats(self.caps, self.clocks), "returnPaths": return_summary(self.paths),
                 "bodySpacing": body_spacing(self.board),
                 "decoupling": self.caps, "clocks": self.clocks, "paths": self.paths,
@@ -363,14 +379,19 @@ def pair_regressions(base, row):
     return issues
 
 
-def clock_copper(board, nets):
+def trace_geometry(board, nets):
     """Local plot data, in editor mil. Include branches, layers and drill sizes."""
-    result = {}
-    for name in sorted(nets):
-        segs = [s for s in board.segs if s.net == name]
-        result[name] = {"lengthMm": mm(sum(s.length for s in segs)),
-                        "segments": [[s.x1, s.y1, s.x2, s.y2, s.w, s.layer] for s in segs],
-                        "vias": [[v.x, v.y, v.d, v.drill] for v in board.vias if v.net == name]}
+    result = {name: {"lengthMm": 0, "segments": [], "vias": []} for name in sorted(nets)}
+    lengths = defaultdict(float)
+    for s in board.segs:
+        if s.net in result:
+            lengths[s.net] += s.length
+            result[s.net]["segments"].append([s.x1, s.y1, s.x2, s.y2, s.w, s.layer])
+    for v in board.vias:
+        if v.net in result:
+            result[v.net]["vias"].append([v.x, v.y, v.d, v.drill])
+    for name, length in lengths.items():
+        result[name]["lengthMm"] = mm(length)
     return result
 
 
@@ -381,7 +402,7 @@ def copper_summary(board, clocks):
     clocks = {row["net"] for row in clocks}
     metrics = si["metrics"]
     return {"returns": return_summary(si["return_paths"]), "paths": si["return_paths"], "layerUse": layer_use(board),
-            "pairCopper": pair_copper(board), "clockCopper": clock_copper(board, clocks),
+            "pairCopper": pair_copper(board), "clockCopper": trace_geometry(board, clocks),
             "clockLengthMm": mm(sum(s.length for s in board.segs if s.net in clocks)),
             "clockVias": sum(v.net in clocks for v in board.vias),
             "splitCritical": metrics["si_split_crit"], "noRefCriticalMm": metrics["si_noref_crit_mm"],
@@ -403,6 +424,8 @@ def inspect_seed(folder, fixture, row, clocks, refs, offset, named):
         routed = load_board(str(fixture / "board.json"), str(folder / "route.ses"),
                             str(fixture / "floorplan.json"), str(dsn), str(fixture / "sch.json"))
         record.update(copper_summary(routed, clocks))
+        pair_nets = {pair[side] for pair in record["pairCopper"] for side in ("p", "n")}
+        record["pairTraces"] = trace_geometry(routed, pair_nets)
         wrong = [n for n, entry in record["layerUse"].items() if entry["outside"]]
         if wrong:
             reasons.append("routed outside requested layers: " + ", ".join(wrong))

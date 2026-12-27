@@ -14,6 +14,7 @@ pcb_flow_analyze({
 ```
 
 - `qualityPlan.run` 给出分析编号。完整数据位于 `work/analysis/<run>/quality-plan.json`。
+- 若客户端会截断长工具结果，可设 `qualityPlan.compact: true`。精简回复保留运行编号、文件路径、候选名、移动数和关键指标。完整移动清单仍在本地，通过 `fromPlan` 传递即可。默认保留完整回复。
 - `clock` 成组移动晶振和负载电容，优先保持信号脚顺序。`supply` 继续把去耦电容移近原供电引脚。`returns` 额外考虑原板的换层点。无改善或完全相同的候选会省略。
 - 可以给 `qualityPlan.startMoves` 传入一份已有移动清单，例如 `pcb_flow_optimize` 的 `bestMoves`。工具先检查锁定器件、通孔、禁布区、器件重叠、电气距离和已接受的约束。合法清单会作为 `start` 候选，所有版本都受 `maxMoves` 总数限制。不要同时传外层 `moves` 或 `preroute: true`，两者都会让原有铜线失效。
 - `balanceSpacing: true` 在已有候选上尝试小幅平移，生成 `spaced`。仅调整移动清单中的器件，保留朝向和所在面。器件包围盒之间的硬检查采用 free-router 的 8 mil 下限，`floorplan.clearance` 是布局器的间距优化目标。`bodySpacing` 报告目标、最小距离、低于目标的器件对数和累计差额。它与铜箔安全间距分别计算。
@@ -37,7 +38,8 @@ pcb_flow_analyze({
 - `alignInterfaces` 生成 `interfaces`。只有在识别出唯一连接器、保护器件、两条各带一个串联电阻的信号线和同一颗芯片的差分引脚时才尝试。保护器件的值需含 ESD、TVS 或 USBLC。工具把保护阵列移近连接器，把配对电阻靠近芯片，还可调整保护器件共用网络上的下拉电阻和附近无保护约束的阻容件。请按实际电路确认串联电阻应靠近芯片。器件数量或连接关系有歧义时，保留原位置。
 - 联合排布挪动了晶振附近的阻容件时，还会尝试生成 `signals`。若旁路电容和偏置电阻接到同一颗芯片的同一引脚，会尝试让电容靠近引脚、电阻排在外侧。只从已移动的阻容件中选取，也会让可识别的单一信号配对器件相互靠近。请检查调整后的电路功能及走线路径。
 - 联合排布和间距优化同时开启时，还会尝试生成 `channels`。它按晶振附近的焊盘遮挡、走线宽度和间距，平移已经获准移动的阻容件，为晶振较远的焊盘留出引线空间。每侧最多连续推动 8 个器件、每次最多 32 mil。负载电容保持原位。实际能否缩短时钟铜线需重布验证。
-- 两个开关默认关闭。打开后仍需在返回的 `candidates` 中选择存在的名称。`interfaces` 优先接续 `clustered`，失败时可从其他可用候选起步。`signals` 需要已生成 `clustered`，并优先接续 `interfaces`。检查 `interfaceStatus`、移动清单和各自的 `frozenPins`，每个候选的总移动数都受 `maxMoves` 限制。
+- `alignInterfaces` 还会尝试 `inline`。它让保护阵列的信号焊盘尽量落在连接器与串联电阻之间，要求正负端方向一致，并把相邻下拉电阻向两侧移。连接器两端的焊盘中心重合时跳过这项尝试。若有联合排布结果，还会复用晶振附近的阻容整理和已选的间距优化。
+- 这些开关默认关闭。打开后在返回的 `candidates` 中选择实际存在的名称。`interfaces` 和 `inline` 优先接续 `clustered`，失败时可从其他可用候选起步。`signals` 需要已生成 `clustered`，并优先接续 `interfaces`。检查 `interfaceStatus`、`inlineStatus`、移动清单和各自的 `frozenPins`，每个候选的移动总数都受 `maxMoves` 限制。
 
 ## 实际重布线
 
@@ -65,7 +67,7 @@ pcb_flow_verify_moves({
 | `frozenPins` | 对比时沿用原布局的去耦目标引脚。完整报告保留重新分配后的 `reassigned` 值。 |
 | `clockMaxMm` 和 `clockLengthMm` | 前者是晶振焊盘到 IC 引脚的最大直线距离。后者是最终 SES 中相关网络的总铜线长度，包含负载支路。 |
 | `clockWorstMm` 和 `clockWorstVias` | 各轮晶振网络总铜长和过孔数的最大值。均值或最大值任一增加都会否决候选。 |
-| `seeds[].clockCopper` | 完整报告按网络列出铜长、线段 `[x1, y1, x2, y2, width, layer]` 和过孔 `[x, y, diameter, drill]`，坐标与线径用编辑器的 mil 单位。 |
+| `seeds[].clockCopper`、`seeds[].pairTraces` | 完整报告按网络列出晶振和差分信号的铜长、线段 `[x1, y1, x2, y2, width, layer]` 和过孔 `[x, y, diameter, drill]`。坐标与线径用编辑器的 mil 单位。MCP 摘要省略几何数组。 |
 | `projectedMissingAtOriginalVias` | 把新电容位置套到旧过孔上的估算，仅用于选点。 |
 | `returnMissing`、`returnChecked`、`returnWorst` | 从各轮新布线重新计算的平均缺失数、平均检查数和单轮最大缺失数。每个换层点的网络名、位置、参考平面和最近回流元件记录在 `seeds[].paths`。 |
 | `repeatedReturnCount`、`repeatedReturns` | 至少两轮成功布线都提示回流缺失的位置。按网络、走线层、参考面和所需元件分组，同组任意两点相距不超过检查半径的一半。MCP 摘要列出前三组，完整报告列出全部。先看出现轮数，再看附近是否有回流元件及最远距离。`centerMil` 是观测点中心，供定位复核。 |

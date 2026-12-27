@@ -6,13 +6,26 @@ import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkRoutedInputs, qualityInputs, readQualityPlan } from "../pcb-flow/quality-inputs.mjs";
+import { checkRoutedInputs, compactQualityPlan, qualityInputs, readQualityPlan } from "../pcb-flow/quality-inputs.mjs";
 import { makeFlow } from "../pcb-flow/flow.mjs";
 
 const never = () => assert.fail("offline validation reached the editor");
 const flow = makeFlow({ evalFn: never, cdpSend: never, openDocumentWait: never });
 const run = "20261201-010203";
 const move = { ref: "C5", x: -50, y: 15, rot: 90 };
+
+test("compact MCP plans keep the run ID and quality metrics without copying placement coordinates", () => {
+  const original = { run, file: "quality-plan.json", returnPaths: { checked: 9, missing: 5, byNet: { DIN: 5 } },
+    copper: { pairCopper: [{}] }, candidates: { supply: {
+      moves: [move], frozenPins: { decapsFar: 2 }, bodySpacing: { shortPairs: 0 }, projectedMissingAtOriginalVias: 4,
+    } } };
+  const brief = compactQualityPlan(original);
+  assert.deepEqual(brief, { run, file: original.file, returnPaths: { checked: 9, missing: 5 }, candidates: {
+    supply: { moveCount: 1, frozenPins: { decapsFar: 2 }, bodySpacing: { shortPairs: 0 }, projectedMissingAtOriginalVias: 4 },
+  } });
+  assert.deepEqual(original.candidates.supply.moves, [move]);
+  assert.deepEqual(compactQualityPlan({ ...original, candidates: {} }).candidates, {});
+});
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "pcb-quality-"));

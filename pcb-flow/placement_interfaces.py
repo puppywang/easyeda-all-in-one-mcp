@@ -16,6 +16,16 @@ def midpoint(pads):
     return SimpleNamespace(x=sum(p.x for p in pads) / len(pads), y=sum(p.y for p in pads) / len(pads))
 
 
+def path_offset(point, start, end):
+    """Distance from a protection pair to the port-to-resistor segment."""
+    dx, dy = end.x-start.x, end.y-start.y
+    length2 = dx*dx + dy*dy
+    if length2 < 1e-8:
+        return distance(point, start)
+    t = max(0, min(1, ((point.x-start.x)*dx+(point.y-start.y)*dy)/length2))
+    return math.hypot(point.x-start.x-t*dx, point.y-start.y-t*dy)
+
+
 def protected_pairs(board):
     nets = board.nets()
     pairs = detect_diff_pairs(board)
@@ -82,7 +92,7 @@ def place_series(board, resistors, pins, spacing):
     return None
 
 
-def attach(board, link, locked, guarded):
+def attach(board, link, locked, guarded, inline=False):
     port, clamp, names, resistors, pins = link
     if locked.intersection([clamp.ref, *(r.ref for r in resistors)]):
         return None
@@ -102,6 +112,14 @@ def attach(board, link, locked, guarded):
                 and box_distance(c, port.bbox) <= 200} - set(shunts)
     movable = passives | set(shunts)
     p, n = names
+    start = midpoint(list(targets.values()))
+    if inline:
+        if distance(targets[p], targets[n]) < 1e-6:
+            return None
+        series = place_series(board, resistors, pins, spacing)
+        if not series:
+            return None
+        end = midpoint([pad(c, name) for c, name in zip(series, names)])
     locs = sites(board, clamp, targets[p], p, count=200, radius=340, within=300,
                  omit=movable, clearance=spacing)
     static = [c for c in board.comps.values() if c.ref not in movable and c.ref != clamp.ref and obstacles(clamp, c)
@@ -109,10 +127,16 @@ def attach(board, link, locked, guarded):
 
     def cost(c):
         a, b = pad(c, p), pad(c, n)
-        if (a.x-b.x)*(targets[p].x-targets[n].x) + (a.y-b.y)*(targets[p].y-targets[n].y) < -1e-6:
+        dx, dy = targets[p].x - targets[n].x, targets[p].y - targets[n].y
+        order = (a.x-b.x)*dx + (a.y-b.y)*dy
+        # Require the same direction in the inline variant (cosine >= 0.95).
+        # The nearest-placement variant may use a perpendicular pin row.
+        if order < -1e-6 or (inline and order < 0.95 * distance(a, b) * math.hypot(dx, dy)):
             return math.inf
         lengths = distance(a, targets[p]), distance(b, targets[n])
-        return max(lengths) + abs(lengths[0] - lengths[1]) + 5 * sum(max(0, spacing-float(gap(c, q))) for q in static)
+        alignment = 3 * path_offset(midpoint((a, b)), start, end) if inline else 0
+        return (max(lengths) + abs(lengths[0] - lengths[1]) + alignment
+                + 5 * sum(max(0, spacing-float(gap(c, q))) for q in static))
 
     if not locs:
         return None
@@ -124,6 +148,14 @@ def attach(board, link, locked, guarded):
     for ref, net in shunts.items():
         c = trial.comps[ref]
         anchor = midpoint([p for p in port.pads if p.net == net])
+        if inline:
+            # Keep the flank shunts outside the signal pair's escape path.
+            if abs(best.x-port.x) > abs(best.y-port.y):
+                anchor.y = (max(anchor.y, best.bbox[3]+spacing) if anchor.y > start.y
+                            else min(anchor.y, best.bbox[1]-spacing))
+            else:
+                anchor.x = (max(anchor.x, best.bbox[2]+spacing) if anchor.x > start.x
+                            else min(anchor.x, best.bbox[0]-spacing))
         options = sites(trial, c, anchor, net, count=1, omit=movable, radius=300, clearance=spacing)
         if not options:
             return None
@@ -139,7 +171,7 @@ def attach(board, link, locked, guarded):
     return with_moves(trial, [pose(c) for c in pair])
 
 
-def align_interfaces(board, locked, guarded):
+def align_interfaces(board, locked, guarded, inline=False):
     trial = board
     moved = set()
     for link in protected_pairs(board):
@@ -147,7 +179,7 @@ def align_interfaces(board, locked, guarded):
         group = {clamp.ref, *(c.ref for c in resistors)}
         if moved.intersection(group):
             continue
-        alternative = attach(trial, link, locked | moved, guarded)
+        alternative = attach(trial, link, locked | moved, guarded, inline)
         if alternative:
             moved.update(r for r, c in alternative.comps.items() if pose(c) != pose(trial.comps[r]))
             trial = alternative

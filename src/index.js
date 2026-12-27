@@ -17,6 +17,7 @@ import { netClassColor, normalizeColor, setupNetClasses } from "./net-classes.mj
 import { classifyNoConnect } from "./nc-report.mjs";
 import { makeWireJobs } from "./wire-jobs.mjs";
 import { makeFlow } from "../pcb-flow/flow.mjs";
+import { compactQualityPlan } from "../pcb-flow/quality-inputs.mjs";
 import { FREE_TIER, chargeBlockMessage, crossesFreeLine, freeCheck, guardPaidProcess, raiseViaRules, viaMinimaMm } from "../pcb-flow/free-tier.mjs";
 import { sharedEditor, FOCUS_EMULATION_METHOD } from "./shared-editor.mjs";
 import { makePageJobs, sleep } from "./page-jobs.mjs";
@@ -2072,6 +2073,7 @@ server.registerTool("pcb_flow_analyze", {
     whatif: z.boolean().optional().describe("evaluate move suggestions (default true; false is faster)"),
     qualityPlan: z.object({
       maxMoves: z.number().int().min(1).max(100).optional(),
+      compact: z.boolean().optional().describe("Return just the plan ID, file links, move counts and quality metrics. Full moves remain on disk for pcb_flow_verify_moves.fromPlan. Default false."),
       repackNeighbors: z.boolean().optional().describe("Also try a bounded joint assignment for crowded supply pins. May reposition unlocked surface-mount R/C neighbors, crystal groups and small ICs. Offline candidate only."),
       alignInterfaces: z.boolean().optional().describe("Try aligning matched series resistors by their IC and a recognized ESD array by its connector. May move nearby passives. Reroute the offline candidate before use."),
       balanceSpacing: z.boolean().optional().describe("Also try small translations within the move set to reduce shortfalls against the floorplan clearance goal without adding parts."),
@@ -2082,6 +2084,11 @@ server.registerTool("pcb_flow_analyze", {
 }, async ({ workDir, ...o }) => {
   try {
     const r = await flow.analyze(workDir, o);
+    if (o.qualityPlan?.compact) {
+      const compact = { out: r.out, files: r.files, schematicComplete: r.schematicComplete, warnings: r.warnings,
+        diffAgainst: r.diffAgainst, qualityPlan: compactQualityPlan(r.qualityPlan) };
+      return text((r.diff ? r.diff + "\n\n" : "") + "```json\n" + JSON.stringify(compact) + "\n```\n");
+    }
     const brief = { out: r.out, files: r.files, issues: r.issues, rules: r.rules, diffAgainst: r.diffAgainst,
       bundle: r.bundle, schematic: r.schematic, schSnapshot: r.schSnapshot, qualityPlan: r.qualityPlan };
     return text(r.summary + (r.diff ? "\n\n" + r.diff : "") + "\n\n```json\n" + JSON.stringify(brief, null, 1) + "\n```\n");

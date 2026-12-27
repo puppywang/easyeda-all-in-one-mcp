@@ -14,11 +14,11 @@ if os.environ.get("FREE_ROUTER_HOME"):
 from free_router.dsn import read_dsn
 from free_router.model import Board, Comp, Pad, Seg, Via
 from free_router.optimize import load_fixture, write_candidate
-from layout_quality import (Planner, clock_copper, layer_use, pair_copper, pair_regressions,
+from layout_quality import (Planner, layer_use, pair_copper, pair_regressions,
                             projected, quality_decision, repeated_returns, review_reasons, summarize_seeds,
-                            verify_poses, worst_pair_copper)
+                            trace_geometry, verify_poses, worst_pair_copper)
 from placement_clusters import load_cost, pack, repack, settle_signals
-from placement_interfaces import align_interfaces, protected_pairs
+from placement_interfaces import align_interfaces, path_offset, protected_pairs
 from placement_sites import aligned, covers, distance, fits, pad, site_axis, sites
 from placement_runner import VerifiedGeometry, check_pads, gate_decision, guarded_decider, replace_places, route_status
 from placement_spacing import body_spacing, clock_channels, push_row, spread
@@ -256,6 +256,32 @@ class QualityTests(unittest.TestCase):
         b.comps["TP1"] = component("TP1", 560, 0, ["IN_P", "GND"])
         self.assertIsNone(align_interfaces(b, set(), {}))
 
+    def test_inline_protection_uses_the_segment_and_honors_the_move_budget(self):
+        left = SimpleNamespace(x=-10, y=1)
+        right = SimpleNamespace(x=10, y=1)
+        self.assertEqual(path_offset(SimpleNamespace(x=0, y=-4), left, right), 5)
+        self.assertEqual(path_offset(SimpleNamespace(x=13, y=-3), left, right), 5)
+        self.assertEqual(path_offset(left, right, right), 20)
+        b = interface_board()
+        trial = align_interfaces(b, {"J9", "U2"}, {}, inline=True)
+        self.assertIsNotNone(trial)
+        self.assertTrue(fits(trial, trial.comps["D7"]))
+        self.assertLess(distance(trial.comps["D7"], b.comps["J9"]), 150)
+        self.assertIsNone(align_interfaces(b, {"R34"}, {}, inline=True))
+        b.routed = True
+        b.segs = [Seg("IN_P", "Top", -250, 220, 290, 0, 5)]
+        planner = Planner(b, ["U2", "J9"])
+        result, reason = planner.interface_candidate({"moves": []}, 2, inline=True)
+        self.assertIsNone(result)
+        self.assertIn("maxMoves", reason)
+        self.assertFalse(planner.plan(2, interfaces=True)["candidates"])
+        full = planner.plan(3, interfaces=True)
+        self.assertIn("interfaces", full["candidates"])
+        self.assertTrue(all(len(c["moves"]) <= 3 for c in full["candidates"].values()))
+        # Coincident pair centroids at a reversible connector have no unique ordering.
+        b.comps["J9"].pads.extend([Pad("J9", "3", "OUT_P", -590, 0), Pad("J9", "4", "OUT_N", -610, 0)])
+        self.assertIsNone(align_interfaces(b, {"U2", "J9"}, {}, inline=True))
+
     def test_joint_assignment_prunes_dead_ends_and_respects_budget(self):
         a = component("C3", 0, 0, ["VCC", "GND"])
         b = component("C4", 0, 5, ["VCC", "GND"])
@@ -442,7 +468,8 @@ class QualityTests(unittest.TestCase):
         b.vias.append(Via("XIN", -10, 0))
         self.assertEqual(layer_use(b)["XIN"]["outside"], ["Bottom"])
         self.assertEqual(layer_use(b)["XIN"]["vias"], 1)
-        copper = clock_copper(b, {"XIN"})
+        copper = trace_geometry(b, {"XIN", "UNUSED"})
+        self.assertEqual(copper["UNUSED"], {"lengthMm": 0, "segments": [], "vias": []})
         self.assertEqual(copper["XIN"]["segments"][-1], [-10, 0, -20, 0, 5, "Bottom"])
         self.assertEqual(copper["XIN"]["vias"], [[-10, 0, 24, 12]])
         self.assertEqual(copper["XIN"]["lengthMm"], round(390 * 0.0254, 3))
@@ -453,6 +480,10 @@ class QualityTests(unittest.TestCase):
         b.segs.append(Seg("XOUT", "Top", 10, 0, 10, -380, 5))
         pair = pair_copper(b)[0]
         self.assertTrue(pair["branched"])
+        both = trace_geometry(b, {pair["p"], pair["n"]})
+        self.assertEqual(both[pair["p"]]["lengthMm"], pair["positiveMm"])
+        self.assertEqual(both[pair["n"]]["lengthMm"], pair["negativeMm"])
+        self.assertEqual(set(trace_geometry(b, {"XIN"})), {"XIN"})
         self.assertEqual(pair["padsP"], 3)
         self.assertEqual(pair["deltaMm"], 0)
         b.segs.append(Seg("XOUT", "Top", 10, -380, 110, -380, 5))

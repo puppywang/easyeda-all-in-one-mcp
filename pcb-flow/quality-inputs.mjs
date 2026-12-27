@@ -8,6 +8,19 @@ const read = file => JSON.parse(readFileSync(file, "utf8"));
 const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 const rawExports = ["analyze.dsn", "route_raw.dsn", "optimize_raw.dsn"];
 
+// Keep the MCP reply small enough for clients with limited tool context.
+// The saved plan on disk retains the full coordinates.
+export function compactQualityPlan({ copper, returnPaths, candidates, ...identity }) {
+  const { missing, checked } = returnPaths;
+  return {
+    ...identity, returnPaths: { missing, checked },
+    candidates: Object.fromEntries(Object.entries(candidates).map(([name, row]) => [name, {
+      moveCount: row.moves.length, frozenPins: row.frozenPins, bodySpacing: row.bodySpacing,
+      projectedMissingAtOriginalVias: row.projectedMissingAtOriginalVias,
+    }])),
+  };
+}
+
 export function qualityInputs(dir, dsn, { tracks = true } = {}) {
   const work = join(dir, "work");
   if (!rawExports.includes(basename(dsn))) throw new Error("qualityPlan requires a raw DSN export");

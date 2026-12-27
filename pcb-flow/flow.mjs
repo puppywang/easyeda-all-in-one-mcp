@@ -804,7 +804,8 @@ export function makeFlow({ evalFn, cdpSend, openDocumentWait }) {
         writeFileSync(file, JSON.stringify({ inputs, ...plan }, null, 2));
         const { stage, baseline, returnPaths, candidates, baselineCopper: { paths, clockCopper, ...copper } } = plan;
         res.qualityPlan = { run: stamp, file, stage, baseline, bodySpacing: plan.bodySpacing,
-          repackStatus: plan.repackStatus, interfaceStatus: plan.interfaceStatus, returnPaths, copper, candidates };
+          repackStatus: plan.repackStatus, interfaceStatus: plan.interfaceStatus, inlineStatus: plan.inlineStatus,
+          returnPaths, copper, candidates };
       }
       const base = compareTo === "previous" ? previous : compareTo;
       if (base && existsSync(join(base, "report.json"))) {
