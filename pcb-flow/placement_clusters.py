@@ -15,8 +15,10 @@ from placement_sites import distance, fits, keepout_boxes, pad, pose, radial_pos
 from placement_spacing import gap, obstacles
 
 
-def pack(domains, node_limit=4000, failure=None, clearance=8):
+def pack(domains, node_limit=4000, failure=None, clearance=8, *, minimum=8):
     """Find one compatible assignment in bounded, deterministic search."""
+    minimum = max(8, minimum)
+    clearance = max(minimum, clearance)
     if not domains or any(not values for values in domains.values()):
         return None
     boxes = {ref: np.array([c.bbox for c in choices]) for ref, choices in domains.items()}
@@ -41,7 +43,8 @@ def pack(domains, node_limit=4000, failure=None, clearance=8):
                 for other in sorted(neighbors[ref].intersection(todo)):
                     indices = todo[other]
                     l, d, r, u = boxes[other][indices].T
-                    ok = (l >= z.min() + 8) | (d >= v.min() + 8) | (r <= a.max() - 8) | (u <= b.max() - 8)
+                    ok = ((l >= z.min() + minimum) | (d >= v.min() + minimum)
+                          | (r <= a.max() - minimum) | (u <= b.max() - minimum))
                     if not ok.any():
                         failure["pair"] = f"{ref}, {other}"
                         return False
@@ -66,12 +69,12 @@ def pack(domains, node_limit=4000, failure=None, clearance=8):
             for other in sorted(neighbors[ref].intersection(remaining)):
                 indices = todo[other]
                 l, d, r, u = boxes[other][indices].T
-                ok = (l >= z + 8) | (d >= v + 8) | (r <= a - 8) | (u <= b - 8)
+                ok = (l >= z + minimum) | (d >= v + minimum) | (r <= a - minimum) | (u <= b - minimum)
                 if not ok.any():
                     failure["pair"] = f"{ref}, {other}"
                     break
                 available = indices[ok]
-                if clearance > 8:
+                if clearance > minimum:
                     separation = np.maximum(np.maximum(l - z, a - r), np.maximum(d - v, b - u))
                     available = available[np.argsort(np.maximum(0, clearance - separation[ok]), kind="stable")]
                 remaining[other] = available

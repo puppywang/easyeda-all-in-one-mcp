@@ -18,7 +18,7 @@ from layout_quality import (Planner, layer_use, missing_signal_copper, pair_copp
                             projected, quality_decision, repeated_returns, return_by_net, review_reasons, summarize_seeds,
                             trace_geometry, verify_poses, worst_pair_copper)
 from placement_clusters import finish_clearance, load_cost, pack, repack, settle_signals, switch_target
-from placement_interfaces import align_interfaces, path_offset, protected_pairs
+from placement_interfaces import align_interfaces, clear_series, path_offset, protected_pairs
 from placement_sites import aligned, covers, distance, fits, pad, site_axis, sites
 from placement_runner import VerifiedGeometry, check_pads, gate_decision, guarded_decider, replace_places, route_status
 from placement_spacing import body_spacing, clock_channels, push_row, spread
@@ -303,6 +303,37 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(all(fits(trial, trial.comps[r]) for r in ("R33", "R34", "D7")))
         self.assertEqual(b.comps["D7"].x, 0)
 
+    def test_series_escape_keeps_pin_limits_and_uses_only_the_same_ics_capacitors(self):
+        b = interface_board()
+        part = b.comps["C5"] = component("C5", 300, 50, ["VCC", "GND"])
+        pin = b.pad("U2.3")
+        start = distance(pad(part, "VCC"), pin)
+        caps = [dict(cap=part.ref, ic_pin=pin.key, dist=start, limit=120, net="VCC", bulk=False)]
+        series = {"R33", "R34"}
+
+        def safe(board, refs):
+            return all(fits(board, board.comps[r]) for r in refs)
+
+        trial = clear_series(b, caps, series, set(), safe, 3)
+        self.assertIsNot(trial, b)
+        self.assertIsNot(trial.comps["C5"], part)
+        self.assertLessEqual(distance(pad(trial.comps["C5"], "VCC"), pin), start + 20)
+        for ref, n in [("R33", "IN_P"), ("R34", "IN_N")]:
+            target = pad(b.comps["U2"], n)
+            self.assertLess(distance(pad(trial.comps[ref], n), target), distance(pad(b.comps[ref], n), target))
+        self.assertLess(trial.comps["R33"].x, trial.comps["R34"].x)
+        self.assertEqual(trial.comps["R33"].y, trial.comps["R34"].y)
+        self.assertEqual(body_spacing(trial)["shortPairs"], 0)
+        self.assertEqual(part.y, 50)
+        self.assertIs(trial.comps["D7"], b.comps["D7"])
+        for locked in ({"R33"}, {"C5"}):
+            self.assertIs(clear_series(b, caps, series, locked, safe, 3), b)
+        for change in (dict(bulk=True), dict(limit=1), dict(ic_pin="D7.1")):
+            self.assertIs(clear_series(b, [{**caps[0], **change}], series, set(), safe, 3), b)
+        self.assertIs(clear_series(b, caps, {"R34"}, set(), safe, 3), b)
+        self.assertIs(clear_series(b, caps, series, set(), lambda *_: False, 3), b)
+        self.assertIs(clear_series(b, caps, series, set(), safe, 1), b)
+
     def test_ambiguous_unknown_or_locked_interfaces_are_left_alone(self):
         b = interface_board()
         for part in ("R34", "D7"):
@@ -361,6 +392,8 @@ class QualityTests(unittest.TestCase):
         domain = {"C3": [a], "C4": [narrow, wide]}
         self.assertIs(pack(domain, clearance=18)["C4"], wide)
         self.assertIs(pack({**domain, "C4": [narrow]}, clearance=18)["C4"], narrow)
+        self.assertIsNone(pack({**domain, "C4": [narrow]}, minimum=18))
+        self.assertIs(pack(domain, minimum=18)["C4"], wide)
 
     def test_cluster_search_keeps_pins_locked_and_places_both_capacitors(self):
         b = example()

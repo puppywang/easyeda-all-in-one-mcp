@@ -24,7 +24,7 @@ from free_router.placement import legal, with_moves
 from free_router.semantic import crystal_analysis, decap_analysis, diffpair_analysis
 from free_router.si import run_si
 from placement_clusters import finish_clearance, repack, settle_signals
-from placement_interfaces import align_interfaces
+from placement_interfaces import align_interfaces, clear_series
 from placement_sites import covers, distance, fits, pad, pose, sites
 from placement_spacing import body_spacing, clock_channels, spread
 
@@ -340,6 +340,18 @@ class Planner:
                     if (final["bodySpacing"]["shortPairs"] < source["bodySpacing"]["shortPairs"] and
                             final["bodySpacing"]["shortfallMil"] < source["bodySpacing"]["shortfallMil"]):
                         sets["clearance"] = final
+            if "inline" in sets:
+                source = sets.get("clearance", sets["inline"])
+                start = with_moves(self.board, source["moves"])
+                refs = {m["ref"] for m in source["moves"]}
+                work = clear_series(start, layout(start, self.owners)[0], refs, self.locked, self.safe, max_moves)
+                if work is not start:
+                    refs = sorted(r for r in self.board.comps if pose(work.comps[r]) != pose(self.board.comps[r]))
+                    if len(refs) <= max_moves and self.safe(work, refs):
+                        final = self.candidate(work, refs)
+                        if (final["bodySpacing"]["shortPairs"] <= source["bodySpacing"]["shortPairs"] and
+                                final["bodySpacing"]["shortfallMil"] <= source["bodySpacing"]["shortfallMil"]):
+                            sets["escape"] = final
         return {**extra, "baseline": stats(self.caps, self.clocks), "returnPaths": return_summary(self.paths),
                 "bodySpacing": body_spacing(self.board),
                 "decoupling": self.caps, "clocks": self.clocks, "paths": self.paths,

@@ -3,11 +3,12 @@ No board-specific identifiers, coordinates or pin numbers are assumed.
 """
 import math
 import re
+from itertools import islice
 from types import SimpleNamespace
 
-from free_router.placement import transformed, with_moves
+from free_router.placement import rect_overlap, transformed, with_moves
 from free_router.semantic import detect_diff_pairs, gnd_nets, power_nets, series_parts
-from placement_clusters import box_distance, clear, return_passives
+from placement_clusters import box_distance, capacitor_sites, clear, pack, return_passives
 from placement_sites import distance, pad, pose, radial_pose, sites
 from placement_spacing import gap, obstacles
 
@@ -62,7 +63,7 @@ def protected_pairs(board):
         yield port, clamp, names, resistors, [pp[0] for pp in pins]
 
 
-def place_series(board, resistors, pins, spacing):
+def series_sites(board, resistors, pins, spacing, omit=(), strict=False):
     ic = board.comps[pins[0].comp]
     a, b = pins
     mid = midpoint(pins)
@@ -75,12 +76,12 @@ def place_series(board, resistors, pins, spacing):
     shapes = [radial_pose(c, p.net, nx, ny) for c, p in zip(resistors, pins)]
     if not all(shapes):
         return None
-    refs = {c.ref for c in resistors}
+    refs = {c.ref for c in resistors} | set(omit)
     half = max(max(abs(c.bbox[i]) for i in ((0, 2) if tx else (1, 3))) for c in shapes)
     depth = max(max(abs(c.bbox[i]) for i in ((0, 2) if nx else (1, 3))) for c in shapes)
     edge = max((x-mid.x)*nx + (y-mid.y)*ny for x,y in (ic.bbox[:2], ic.bbox[2:]))
     other = [c for c in board.comps.values() if c.ref not in refs and obstacles(shapes[0], c)]
-    for limit in dict.fromkeys((spacing, 8)):
+    for limit in ((spacing,) if strict else dict.fromkeys((spacing, 8))):
         pitch = 2 * half + limit + 0.05
         for step in range(0, 260, 5):
             d = edge + depth + limit + step + 0.05
@@ -88,8 +89,64 @@ def place_series(board, resistors, pins, spacing):
                 poses = [transformed(c, mid.x+nx*d+tx*(shift+s*pitch/2), mid.y+ny*d+ty*(shift+s*pitch/2))
                          for c, s in zip(shapes, (-1, 1))]
                 if all(clear(board, c, refs) and all(gap(c, q) >= limit for q in other) for c in poses):
-                    return poses
-    return None
+                    yield poses
+
+
+def place_series(board, resistors, pins, spacing):
+    return next(series_sites(board, resistors, pins, spacing), None)
+
+
+def clear_series(board, caps, refs, locked, safe, budget):
+    """Look for a shorter matched series pair beside its IC. Only rearrange
+    nearby bypass parts serving that same IC, with hard pin and gap bounds.
+    This is an optional further candidate. The unmodified pair is retained.
+    """
+    spacing = max(8, float(board.source["spec"].get("clearance", 8)))
+    for _, _, _, resistors, pins in islice(protected_pairs(board), 4):
+        series = {r.ref for r in resistors}
+        if not series.issubset(refs) or locked.intersection(series):
+            continue
+        center = midpoint(pins)
+        group = {}
+        for cap in caps:
+            ref = cap["cap"]
+            if ref in locked or cap["bulk"] or not board.comps[ref].is_two_pin:
+                continue
+            pin = board.pad(cap["ic_pin"])
+            if (pin.comp == pins[0].comp and distance(pin, center) <= 240
+                    and board.comps[ref].side == resistors[0].side):
+                group[ref] = (cap["net"], pin, min(cap["limit"], cap["dist"] + 20))
+        if not 1 <= len(group) <= 5:
+            continue
+        omit = series | group.keys()
+        fixed = [c for c in board.comps.values() if c.ref not in omit and obstacles(c, resistors[0])]
+        options = {}
+        for ref, spec in group.items():
+            choices = capacitor_sites(board, ref, spec, omit, limit=240, clearance=spacing)
+            part = board.comps[ref]
+            valid = [c for c in choices if distance(c, part) <= 120 and
+                     not any(rect_overlap(c.bbox, o.bbox, spacing) for o in fixed)]
+            net, target, _ = spec
+            options[ref] = sorted(valid, key=lambda c: distance(pad(c, net), target) + 0.2 * distance(c, part))
+        if not all(options.values()):
+            continue
+        positions = series_sites(board, resistors, pins, spacing, omit, strict=True)
+        for pair in islice(positions, 48):
+            if any(distance(pad(r, p.net), p) >= distance(pad(old, p.net), p) - 1
+                   for r, old, p in zip(pair, resistors, pins)):
+                continue
+            domains = {ref: [c for c in choices if not any(rect_overlap(c.bbox, r.bbox, spacing) for r in pair)]
+                       for ref, choices in options.items()}
+            chosen = pack(domains, node_limit=128, minimum=spacing)
+            if not chosen:
+                continue
+            moves = [pose(c) for c in [*pair, *chosen.values()] if pose(c) != pose(board.comps[c.ref])]
+            changed = set(refs) | {m["ref"] for m in moves}
+            if len(changed) <= budget:
+                trial = with_moves(board, moves)
+                if safe(trial, changed):
+                    return trial
+    return board
 
 
 def attach(board, link, locked, guarded, inline=False):
